@@ -61,6 +61,29 @@ def export_all_reports_parallel(corte_fecha: str | None = None) -> None:
     logger.info("Todas las exportaciones paralelas completadas exitosamente en %.2fs", perf_counter() - t_exp)
 
 
+_CLI_ALERT_COMMANDS = frozenset({
+    "download-sap",
+    "run-referencias",
+    "run-cartera",
+    "run-query",
+    "run-proyeccion",
+    "run-gd20",
+    "run-ventas-bi",
+    "run-despacho-bi",
+    "run-despacho-mes",
+    "export-historial",
+    "run-all",
+})
+
+
+def _notify_cli_error_safe(stage: str, error_message: str) -> None:
+    try:
+        from itacamba_reportes.core.notifications import notify_error_alert_from_env
+        notify_error_alert_from_env(stage=stage, error_message=error_message)
+    except Exception:
+        pass
+
+
 def run_all(
     force: bool = False,
     force_cartera: bool = False,
@@ -90,11 +113,7 @@ def run_all(
             func()
         except Exception as exc:
             logger.error("Fallo crítico en etapa %s: %s", name, exc)
-            try:
-                from itacamba_reportes.core.notifications import notify_error_alert_from_env
-                notify_error_alert_from_env(stage=f"CLI run-all: {name}", error_message=str(exc))
-            except Exception:
-                pass
+            _notify_cli_error_safe(f"CLI run-all: {name}", str(exc))
             return 1
 
     logger.info("==================================================")
@@ -394,6 +413,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         logger.exception("Error en ejecución de %s: %s", args.command, exc)
+        if args.command in _CLI_ALERT_COMMANDS:
+            _notify_cli_error_safe(f"CLI {args.command}", str(exc))
         return 1
 
 

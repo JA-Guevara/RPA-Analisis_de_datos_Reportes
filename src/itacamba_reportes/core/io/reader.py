@@ -491,6 +491,15 @@ class FastExcelReader:
                 )
 
         df = df.dropna(how="all")
+        if not df.empty and len(df.columns) > 0:
+            non_blank = pd.Series(False, index=df.index)
+            for col_idx in range(len(df.columns)):
+                s = df.iloc[:, col_idx]
+                if pd.api.types.is_string_dtype(s.dtype) or s.dtype == object:
+                    non_blank = non_blank | (s.notna() & s.fillna("").astype(str).str.strip().ne(""))
+                else:
+                    non_blank = non_blank | s.notna()
+            df = df.loc[non_blank]
 
         if self.spec.dedupe_keys:
             valid_keys = [k for k in self.spec.dedupe_keys if k in df.columns]

@@ -2397,6 +2397,64 @@ class TestEltPipeline(unittest.TestCase):
         m_proy.assert_called_once_with(force=True)
         m_gd20.assert_called_once_with(is_fin_de_mes=False, corte_fecha=None, force=True)
 
+    def test_audit_mhtml_blank_rows_download_env_and_cli_error_alerts(self):
+        from itacamba_reportes.cli import main as cli_main
+        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.core.io.reader import ExcelSourceSpec, FastExcelReader
+        from itacamba_reportes.sap.actions.download_action import execute_download_all_sap
+
+        # 1. Filas completamente vacias o con espacios en MHTML (.xls) se descartan limpiamente
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            mhtml = (
+                "MIME-Version: 1.0\r\n"
+                "X-Document-Type: Worksheet\r\n"
+                "Content-Type: multipart/related; boundary=\"NEXTMIME\"\r\n\r\n"
+                "--NEXTMIME\r\n"
+                "Content-Type: text/html; charset=\"UTF-8\"\r\n"
+                "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+                "<html><body><table>"
+                "<tr><td>Cliente</td><td>Nombre</td><td>Div</td></tr>"
+                "<tr><td>1001</td><td>CLI UNO</td><td>LP</td></tr>"
+                "<tr><td></td><td>   </td><td></td></tr>"
+                "<tr><td>1002</td><td>CLI DOS</td><td>SC</td></tr>"
+                "</table></body></html>\r\n"
+                "--NEXTMIME--\r\n"
+            )
+            (base / "TEST_MHTML.xls").write_bytes(mhtml.encode("utf-8"))
+            spec = ExcelSourceSpec(
+                name="TEST_MHTML",
+                file_pattern="TEST_MHTML*.xls",
+                sheet=0,
+                header_row=0,
+                required_columns=("Cliente", "Nombre"),
+            )
+            df = FastExcelReader(spec, base).read_raw()
+            self.assertEqual(len(df), 2)
+            self.assertEqual(list(df["Cliente"].astype(str)), ["1001", "1002"])
+
+        # 2. execute_download_all_sap exige PATH_INSUMOS_DINAMICOS sin fallar con TypeError
+        fake_mgr = MagicMock()
+        with patch.object(EnvConfig, "DYNAMIC_INPUTS_PATH", None):
+            with self.assertRaises(ValueError):
+                execute_download_all_sap(fake_mgr, target_dir=None)
+
+        # 3. Comandos CLI individuales alertan via webhook cuando fallan
+        with patch("itacamba_reportes.cli.ensure_schema_current"), patch(
+            "itacamba_reportes.cli.run_cartera",
+            side_effect=RuntimeError("Fallo simulado CARTERA CLI"),
+        ), patch(
+            "itacamba_reportes.core.notifications.notify_error_alert_from_env",
+            return_value={"status": "sent"},
+        ) as m_alert:
+            rc = cli_main(["run-cartera"])
+
+        self.assertEqual(rc, 1)
+        m_alert.assert_called_once_with(
+            stage="CLI run-cartera",
+            error_message="Fallo simulado CARTERA CLI",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
