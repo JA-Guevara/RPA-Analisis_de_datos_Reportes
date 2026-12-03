@@ -945,6 +945,56 @@
             <p class="hint" x-show="configuracionActiva().frecuencia !== 'manual' && !tieneDiasCalendarioActivo()">Este perfil no tiene fechas próximas asignadas para el mes elegido. Edítalo en Programador antes de iniciar la programación.</p>
             <p class="hint" x-show="perfilMesEsFuturo()">Este perfil está preparado para un mes futuro. Puedes iniciar la programación; la ejecución inmediata estará disponible cuando empiece ese mes.</p>
 
+            <details class="profile-direct-settings" x-show="configuracionActiva().id">
+              <summary>⚡ Prueba rápida por minutos (corridas seguidas de validación)</summary>
+              <div class="profile-direct-body">
+                <p class="hint" style="margin:0">Ejecuta ciclos seguidos cada N minutos sin depender del calendario del mes. Ideal para probar estabilidad o detectar errores en producción.</p>
+                <div class="grid" style="grid-template-columns: 1fr 1fr; gap:10px">
+                  <div class="field">
+                    <label for="quick-int-mins">Repetir cada (minutos)</label>
+                    <input id="quick-int-mins" class="input mono" type="number" min="1" max="1440" x-model.number="pruebaIntervalo.intervaloMinutos" :disabled="cronogramaActivo || ejecutando">
+                    <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:4px">
+                      <template x-for="m in [5, 10, 15, 20, 30]" :key="m">
+                        <button type="button" class="btn btn-sm btn-ghost" @click="pruebaIntervalo.intervaloMinutos = m" :disabled="cronogramaActivo || ejecutando" x-text="m + ' min'"></button>
+                      </template>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="quick-int-runs">Cantidad de corridas seguidas</label>
+                    <input id="quick-int-runs" class="input mono" type="number" min="1" max="100" x-model.number="pruebaIntervalo.maxCorridas" :disabled="cronogramaActivo || ejecutando">
+                    <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:4px">
+                      <template x-for="n in [2, 4, 6, 8]" :key="n">
+                        <button type="button" class="btn btn-sm btn-ghost" @click="pruebaIntervalo.maxCorridas = n" :disabled="cronogramaActivo || ejecutando" x-text="n + 'x'"></button>
+                      </template>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="quick-int-delay">Primera ejecución</label>
+                    <select id="quick-int-delay" class="input" x-model.number="pruebaIntervalo.retrasoInicialSegundos" :disabled="cronogramaActivo || ejecutando">
+                      <option value="10">En 10 segundos (casi inmediato)</option>
+                      <option value="60">En 1 minuto</option>
+                      <option value="300">En 5 minutos</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="quick-int-modo">Periodo a procesar</label>
+                    <select id="quick-int-modo" class="input" x-model="pruebaIntervalo.modo" :disabled="cronogramaActivo || ejecutando">
+                      <option value="perfil">Usar fechas/modo del perfil activo</option>
+                      <option value="diaria">Hoy del mes (&lt; hoy)</option>
+                      <option value="cierre">Acumulado del mes (incluye hoy)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row between" style="gap:10px; flex-wrap:wrap; align-items:center">
+                  <span class="hint" x-text="'Programará ' + (Number(pruebaIntervalo.maxCorridas) || 4) + ' corrida(s) cada ' + (Number(pruebaIntervalo.intervaloMinutos) || 10) + ' min · SAP: ' + (descargarSapAntes ? 'sí' : 'no') + '.'"></span>
+                  <button type="button" class="btn btn-primary"
+                          :disabled="cronogramaActivo || ejecutando || iniciandoPruebaIntervalo"
+                          @click="iniciarPruebaIntervalo()"
+                          x-text="iniciandoPruebaIntervalo ? 'Programando prueba…' : 'Iniciar serie por minutos'"></button>
+                </div>
+              </div>
+            </details>
+
             <div class="calendar-schedule-status" x-show="cronogramaActivo || cronogramaMensaje" x-cloak>
               <span class="dot" :class="cronogramaActivo ? 'run' : 'idle'"></span>
               <div>
@@ -1588,21 +1638,50 @@
               <input id="cfg-horafija" class="input mono" type="time" x-model="editCfg.horaFija">
             </div>
             <div class="field" x-show="editCfg.frecuencia === 'intervalo'">
-              <label for="cfg-intervalo">Repetir cada</label>
-              <select id="cfg-intervalo" class="input" x-model.number="editCfg.intervaloHoras">
-                <option value="1">Cada 1 hora</option><option value="2">Cada 2 horas</option><option value="3">Cada 3 horas</option><option value="4">Cada 4 horas</option><option value="6">Cada 6 horas</option><option value="8">Cada 8 horas</option><option value="12">Cada 12 horas</option><option value="24">Cada 24 horas</option>
+              <label for="cfg-intervalo-unidad">Unidad de repetición</label>
+              <select id="cfg-intervalo-unidad" class="input" x-model="editCfg.intervaloUnidad" @change="ajustarUnidadIntervalo(editCfg)">
+                <option value="horas">Horas</option>
+                <option value="minutos">Minutos</option>
               </select>
             </div>
             <div class="field" x-show="editCfg.frecuencia === 'intervalo'">
-              <label for="cfg-hini">Primera ejecución</label>
+              <label :for="editCfg.intervaloUnidad === 'minutos' ? 'cfg-intervalo-min' : 'cfg-intervalo'" x-text="editCfg.intervaloUnidad === 'minutos' ? 'Repetir cada (minutos)' : 'Repetir cada (horas)'"></label>
+              <template x-if="editCfg.intervaloUnidad === 'minutos'">
+                <div>
+                  <input id="cfg-intervalo-min" class="input mono" type="number" min="1" max="1440" x-model.number="editCfg.intervaloMinutos">
+                  <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:6px">
+                    <template x-for="m in [5, 10, 15, 20, 30, 45]" :key="m">
+                      <button type="button" class="btn btn-sm btn-ghost" @click="editCfg.intervaloMinutos = m" x-text="m + 'm'"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+              <template x-if="editCfg.intervaloUnidad !== 'minutos'">
+                <input id="cfg-intervalo" class="input mono" type="number" min="1" max="24" x-model.number="editCfg.intervaloHoras">
+              </template>
+            </div>
+            <div class="field" x-show="editCfg.frecuencia === 'intervalo'">
+              <div class="row between" style="gap:6px; align-items:center">
+                <label for="cfg-hini" style="margin:0">Primera ejecución</label>
+                <button type="button" class="btn btn-sm btn-ghost" style="padding:2px 8px; font-size:11px" @click="fijarInicioDesdeAhora(editCfg)">Ahora (+1m)</button>
+              </div>
               <input id="cfg-hini" class="input mono" type="time" x-model="editCfg.horaInicioVentana">
             </div>
             <div class="field" x-show="editCfg.frecuencia === 'intervalo'">
               <label for="cfg-hfin">Última ejecución permitida</label>
               <input id="cfg-hfin" class="input mono" type="time" x-model="editCfg.horaFinVentana">
             </div>
+            <div class="field" style="grid-column: 1 / -1" x-show="editCfg.frecuencia === 'intervalo'">
+              <label for="cfg-max-corridas">Límite de corridas seguidas por día (opcional)</label>
+              <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap">
+                <input id="cfg-max-corridas" class="input mono" style="max-width:160px" type="number" min="0" max="500" placeholder="Sin límite" x-model="editCfg.maxCorridas">
+                <button type="button" class="btn btn-sm btn-ghost" @click="editCfg.maxCorridas = 4">4 corridas</button>
+                <button type="button" class="btn btn-sm btn-ghost" @click="editCfg.maxCorridas = 6">6 corridas</button>
+                <button type="button" class="btn btn-sm btn-ghost" @click="editCfg.maxCorridas = ''">Sin límite</button>
+              </div>
+            </div>
           </div>
-          <span class="hint" x-show="editCfg.frecuencia === 'intervalo'">Ejemplo: cada 4 horas, desde 08:00 hasta 20:00. Las corridas respetan ese rango.</span>
+          <span class="hint" x-show="editCfg.frecuencia === 'intervalo'" x-text="'Resumen actual: ' + textoIntervalo(editCfg) + ' · entre ' + (editCfg.horaInicioVentana || '08:00') + ' y ' + (editCfg.horaFinVentana || '18:00') + '.'"></span>
           <p class="hint" x-show="editCfg.frecuencia === 'manual'">El perfil guarda días y periodos. No inicia un cronograma automático.</p>
         </div>
 
@@ -1624,11 +1703,22 @@
               </div>
               <div class="profile-type-interval" x-show="editCfg.horariosPorTipo[tipo.id].frecuencia === 'intervalo'">
                 <div class="field">
-                  <label :for="'cfg-tipo-cada-' + tipo.id">Repetir cada</label>
-                  <select class="input" :id="'cfg-tipo-cada-' + tipo.id" x-model.number="editCfg.horariosPorTipo[tipo.id].intervaloHoras">
-                    <option value="1">1 hora</option><option value="2">2 horas</option><option value="3">3 horas</option><option value="4">4 horas</option><option value="6">6 horas</option><option value="8">8 horas</option><option value="12">12 horas</option><option value="24">24 horas</option>
+                  <label :for="'cfg-tipo-unidad-' + tipo.id">Unidad</label>
+                  <select class="input" :id="'cfg-tipo-unidad-' + tipo.id" x-model="editCfg.horariosPorTipo[tipo.id].intervaloUnidad" @change="ajustarUnidadIntervalo(editCfg.horariosPorTipo[tipo.id])">
+                    <option value="horas">Horas</option>
+                    <option value="minutos">Minutos</option>
                   </select>
                 </div>
+                <div class="field">
+                  <label :for="'cfg-tipo-cada-' + tipo.id" x-text="editCfg.horariosPorTipo[tipo.id].intervaloUnidad === 'minutos' ? 'Cada (min)' : 'Cada (h)'"></label>
+                  <template x-if="editCfg.horariosPorTipo[tipo.id].intervaloUnidad === 'minutos'">
+                    <input class="input mono" type="number" min="1" max="1440" :id="'cfg-tipo-cada-' + tipo.id" x-model.number="editCfg.horariosPorTipo[tipo.id].intervaloMinutos">
+                  </template>
+                  <template x-if="editCfg.horariosPorTipo[tipo.id].intervaloUnidad !== 'minutos'">
+                    <input class="input mono" type="number" min="1" max="24" :id="'cfg-tipo-cada-' + tipo.id" x-model.number="editCfg.horariosPorTipo[tipo.id].intervaloHoras">
+                  </template>
+                </div>
+                <div class="field"><label :for="'cfg-tipo-max-' + tipo.id">Máx/día</label><input class="input mono" type="number" min="0" max="500" placeholder="∞" :id="'cfg-tipo-max-' + tipo.id" x-model="editCfg.horariosPorTipo[tipo.id].maxCorridas"></div>
                 <div class="field"><label :for="'cfg-tipo-inicio-' + tipo.id">Desde</label><input class="input mono" type="time" :id="'cfg-tipo-inicio-' + tipo.id" x-model="editCfg.horariosPorTipo[tipo.id].horaInicioVentana"></div>
                 <div class="field"><label :for="'cfg-tipo-fin-' + tipo.id">Hasta</label><input class="input mono" type="time" :id="'cfg-tipo-fin-' + tipo.id" x-model="editCfg.horariosPorTipo[tipo.id].horaFinVentana"></div>
               </div>
@@ -2217,6 +2307,8 @@ document.addEventListener('alpine:init', () => {
     cronogramaMensaje: '',
     iniciandoCronograma: false,
     deteniendoCronograma: false,
+    iniciandoPruebaIntervalo: false,
+    pruebaIntervalo: { intervaloMinutos: 10, maxCorridas: 4, retrasoInicialSegundos: 10, modo: 'perfil' },
 
     calendario: null,
     calendariosPerfiles: {},
@@ -2370,7 +2462,10 @@ document.addEventListener('alpine:init', () => {
               ...p,
               frecuencia: p.frecuencia || 'diaria',
               horaFija: p.horaFija || '06:00',
+              intervaloUnidad: p.intervaloUnidad || (p.intervaloMinutos ? 'minutos' : 'horas'),
+              intervaloMinutos: Number(p.intervaloMinutos) || 15,
               intervaloHoras: Number(p.intervaloHoras) || 4,
+              maxCorridas: p.maxCorridas ?? '',
               horaInicioVentana: p.horaInicioVentana || '08:00',
               horaFinVentana: p.horaFinVentana || '18:00',
               incluirHoy: p.incluirHoy !== undefined ? !!p.incluirHoy : p.modo === 'cierre',
@@ -2558,6 +2653,57 @@ document.addEventListener('alpine:init', () => {
         this.asegurarSondeo();
       } finally {
         this.iniciandoCronograma = false;
+      }
+    },
+
+    async iniciarPruebaIntervalo() {
+      if (this.cronogramaActivo || this.ejecutando || this.iniciandoPruebaIntervalo) return;
+      if (!this.api) {
+        this.avisar('Abre el portal desde el bot de escritorio para ejecutar series por intervalos.', 'warn');
+        return;
+      }
+      const mins = Number(this.pruebaIntervalo.intervaloMinutos);
+      const runs = Number(this.pruebaIntervalo.maxCorridas);
+      if (!Number.isInteger(mins) || mins < 1 || mins > 1440) {
+        this.avisar('El intervalo debe estar entre 1 y 1440 minutos.', 'warn');
+        return;
+      }
+      if (!Number.isInteger(runs) || runs < 1 || runs > 100) {
+        this.avisar('La cantidad de corridas seguidas debe estar entre 1 y 100.', 'warn');
+        return;
+      }
+      this.iniciandoPruebaIntervalo = true;
+      try {
+        const perfil = this.configuracionActiva() || {};
+        const modoSel = this.pruebaIntervalo.modo || 'perfil';
+        const modo = modoSel === 'perfil' ? (perfil.modo || 'diaria') : modoSel;
+        const incluirHoy = modoSel === 'perfil' ? !!perfil.incluirHoy : (modo === 'cierre');
+        const payload = {
+          nombre: `Serie ${runs}x cada ${mins} min (${perfil.nombre || 'Prueba'})`,
+          configuracionId: perfil.id || 'prueba_intervalo',
+          intervaloMinutos: mins,
+          maxCorridas: runs,
+          retrasoInicialSegundos: Number(this.pruebaIntervalo.retrasoInicialSegundos ?? 10),
+          modo,
+          incluirHoy,
+          fechaDesde: perfil.fechaDesde || (hoyISO().slice(0, 7) + '-01'),
+          fechaHasta: perfil.fechaHasta || hoyISO(),
+          descargarSap: !!this.descargarSapAntes,
+        };
+        const result = await this.llamar('start_interval_test_schedule', JSON.stringify(payload));
+        if (!result || result.status === 'error') {
+          this.avisar(result?.message || 'No se pudo iniciar la serie por minutos.', 'error');
+          return;
+        }
+        this.schedulerActivo = true;
+        this.cronogramaActivo = true;
+        this.cronogramaMensaje = '';
+        this.estadoCronograma = { ...this.estadoCronograma, ...result, active: true };
+        this.proximaEjecucion = result.next_run || null;
+        this.avisar(result.message || `Serie iniciada: ${runs} corridas cada ${mins} min.`, 'success');
+        this.asegurarSondeo();
+      } finally {
+        this.iniciandoPruebaIntervalo = false;
       }
     },
 
@@ -3062,7 +3208,7 @@ document.addEventListener('alpine:init', () => {
       const hora = this.horaDiaCalendario(this.calendario.fechaActiva);
       const perfil = this.configuracionActiva();
       return perfil.frecuencia === 'intervalo'
-        ? `Desde ${hora} · cada ${perfil.intervaloHoras || 4} h hasta ${perfil.horaFinVentana || '18:00'}`
+        ? `Desde ${hora} · ${this.textoIntervalo(perfil)} hasta ${perfil.horaFinVentana || '18:00'}`
         : `Una vez · ${hora}`;
     },
 
@@ -3251,11 +3397,40 @@ document.addEventListener('alpine:init', () => {
       return '📅';
     },
 
+    textoIntervalo(regla) {
+      if (!regla) return 'Cada 4 h';
+      const unidad = regla.intervaloUnidad || (regla.intervaloMinutos ? 'minutos' : 'horas');
+      const base = unidad === 'minutos'
+        ? `Cada ${Number(regla.intervaloMinutos || 15)} min`
+        : `Cada ${Number(regla.intervaloHoras || 4)} h`;
+      const maxC = Number(regla.maxCorridas);
+      return maxC > 0 ? `${base} (máx. ${maxC}x)` : base;
+    },
+
+    ajustarUnidadIntervalo(regla) {
+      if (!regla) return;
+      if (regla.intervaloUnidad === 'minutos') {
+        if (!regla.intervaloMinutos || Number(regla.intervaloMinutos) < 1) regla.intervaloMinutos = 10;
+      } else if (!regla.intervaloHoras || Number(regla.intervaloHoras) < 1) {
+        regla.intervaloHoras = 4;
+      }
+    },
+
+    fijarInicioDesdeAhora(regla) {
+      if (!regla) return;
+      const d = new Date(Date.now() + 60000);
+      const p = x => String(x).padStart(2, '0');
+      regla.horaInicioVentana = `${p(d.getHours())}:${p(d.getMinutes())}`;
+      if (!regla.horaFinVentana || regla.horaFinVentana < regla.horaInicioVentana) {
+        regla.horaFinVentana = '23:59';
+      }
+    },
+
     textoCicloCorto(c) {
       if (!c) return '';
       if (c.frecuencia === 'manual') return 'Manual';
       if (c.frecuencia === 'diaria') return 'Una vez · ' + (c.horaFija || '06:00');
-      if (c.frecuencia === 'intervalo') return 'Cada ' + (c.intervaloHoras || 4) + 'h';
+      if (c.frecuencia === 'intervalo') return this.textoIntervalo(c);
       return '06:00';
     },
 
@@ -3275,6 +3450,10 @@ document.addEventListener('alpine:init', () => {
     abrirModalConfiguracion(cfg) {
       if (cfg) {
         this.editCfg = JSON.parse(JSON.stringify(cfg));
+        this.editCfg.intervaloUnidad = this.editCfg.intervaloUnidad || (this.editCfg.intervaloMinutos ? 'minutos' : 'horas');
+        this.editCfg.intervaloMinutos = Number(this.editCfg.intervaloMinutos) || 15;
+        this.editCfg.intervaloHoras = Number(this.editCfg.intervaloHoras) || 4;
+        this.editCfg.maxCorridas = this.editCfg.maxCorridas ?? '';
         this.editCfg.periodoDatos = this.editCfg.periodoDatos || (this.editCfg.modo === 'rango' ? 'rango' : (this.editCfg.modo === 'cierre' ? 'mes_anterior' : 'mes_actual'));
         this.editCfg.mesEjecucion = this.editCfg.mesEjecucion || (this.editCfg.fechaHasta || hoyISO()).slice(0, 7);
         this.editCfg.diasMes = Array.isArray(this.editCfg.diasMes) ? this.editCfg.diasMes : Array.from({ length: 31 }, (_, i) => i + 1);
@@ -3292,7 +3471,10 @@ document.addEventListener('alpine:init', () => {
           horaFija: '06:00',
           horaInicioVentana: '08:00',
           horaFinVentana: '22:00',
+          intervaloUnidad: 'horas',
+          intervaloMinutos: 15,
           intervaloHoras: 4,
+          maxCorridas: '',
           diasSemana: [],
           diasMes: [],
           periodoDatos: 'mes_actual',
@@ -3364,7 +3546,10 @@ document.addEventListener('alpine:init', () => {
           horaFija: current.horaFija || this.editCfg.horaFija || '06:00',
           horaInicioVentana: current.horaInicioVentana || this.editCfg.horaInicioVentana || '08:00',
           horaFinVentana: current.horaFinVentana || this.editCfg.horaFinVentana || '18:00',
+          intervaloUnidad: current.intervaloUnidad || this.editCfg.intervaloUnidad || (current.intervaloMinutos ? 'minutos' : 'horas'),
+          intervaloMinutos: Number(current.intervaloMinutos || this.editCfg.intervaloMinutos || 15),
           intervaloHoras: Number(current.intervaloHoras || this.editCfg.intervaloHoras || 4),
+          maxCorridas: current.maxCorridas ?? this.editCfg.maxCorridas ?? '',
         };
       });
     },
@@ -3419,7 +3604,7 @@ document.addEventListener('alpine:init', () => {
       if (frequency === 'manual') return 'Solo ejecución manual';
       const rule = this.editCfg?.usarHorarioPorTipo ? this.editCfg.horariosPorTipo?.[tipo] : this.editCfg;
       if (frequency === 'intervalo') {
-        return `Cada ${rule?.intervaloHoras || 4} h · desde ${this.horaDiaEdicion(fecha)} hasta ${rule?.horaFinVentana || '18:00'}`;
+        return `${this.textoIntervalo(rule)} · desde ${this.horaDiaEdicion(fecha)} hasta ${rule?.horaFinVentana || '18:00'}`;
       }
       return `Una vez · ${this.horaDiaEdicion(fecha)}`;
     },
@@ -3752,11 +3937,20 @@ document.addEventListener('alpine:init', () => {
       const frecuenciaValida = (frecuencia, regla) => {
         if (frecuencia === 'diaria') return horaValida(regla?.horaFija);
         if (frecuencia !== 'intervalo') return false;
+        if (!horaValida(regla?.horaInicioVentana) || !horaValida(regla?.horaFinVentana)) return false;
+        if (regla.horaInicioVentana > regla.horaFinVentana) return false;
+        const maxRaw = regla?.maxCorridas;
+        if (maxRaw !== undefined && maxRaw !== null && String(maxRaw).trim() !== '' && Number(maxRaw) !== 0) {
+          const maxN = Number(maxRaw);
+          if (!Number.isInteger(maxN) || maxN < 1 || maxN > 500) return false;
+        }
+        const unidad = regla?.intervaloUnidad || (regla?.intervaloMinutos ? 'minutos' : 'horas');
+        if (unidad === 'minutos') {
+          const mins = Number(regla?.intervaloMinutos);
+          return Number.isInteger(mins) && mins >= 1 && mins <= 1440;
+        }
         const intervalo = Number(regla?.intervaloHoras);
-        return horaValida(regla?.horaInicioVentana)
-          && horaValida(regla?.horaFinVentana)
-          && regla.horaInicioVentana <= regla.horaFinVentana
-          && Number.isInteger(intervalo) && intervalo >= 1 && intervalo <= 24;
+        return Number.isInteger(intervalo) && intervalo >= 1 && intervalo <= 24;
       };
       if (!this.editCfg.usarHorarioPorTipo && this.editCfg.frecuencia !== 'manual'
         && !frecuenciaValida(this.editCfg.frecuencia, this.editCfg)) {
@@ -3920,7 +4114,7 @@ document.addEventListener('alpine:init', () => {
         return `Una vez · ${c.horaFija || '06:00'}`;
       }
       if (c.frecuencia === 'intervalo') {
-        return `Cada ${c.intervaloHoras || 4} h · ${c.horaInicioVentana || '08:00'}–${c.horaFinVentana || '18:00'}`;
+        return `${this.textoIntervalo(c)} · ${c.horaInicioVentana || '08:00'}–${c.horaFinVentana || '18:00'}`;
       }
       return 'Solo manual';
     },
@@ -3939,7 +4133,7 @@ document.addEventListener('alpine:init', () => {
         if (!hasDays) return '';
         const rule = cfg.horariosPorTipo?.[tipo.id] || {};
         const schedule = rule.frecuencia === 'intervalo'
-          ? `cada ${rule.intervaloHoras || 4} h (${rule.horaInicioVentana || '08:00'}–${rule.horaFinVentana || '18:00'})`
+          ? `${this.textoIntervalo(rule).toLowerCase()} (${rule.horaInicioVentana || '08:00'}–${rule.horaFinVentana || '18:00'})`
           : (rule.horaFija || '06:00');
         return `${tipo.nombreCorto} ${schedule}`;
       }).filter(Boolean);

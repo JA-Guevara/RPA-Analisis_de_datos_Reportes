@@ -598,6 +598,108 @@ class BotBridge:
 
         return self._activate_schedule_jobs(jobs, skipped, "Calendario mensual")
 
+    @staticmethod
+    def _resolve_interval_spec(rule: dict[str, Any]) -> tuple[int, str, int]:
+        has_mins = rule.get("intervaloMinutos") not in (None, "")
+        unit_raw = str(rule.get("intervaloUnidad") or ("minutos" if has_mins else "horas")).strip().lower()
+        if unit_raw in ("m", "min", "mins", "minuto", "minutos"):
+            raw_val = rule.get("intervaloMinutos") if has_mins else rule.get("intervaloValor")
+            if raw_val in (None, ""):
+                raw_val = rule.get("intervaloHoras")
+            try:
+                val = int(raw_val if raw_val not in (None, "") else 15)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("El intervalo en minutos debe ser un número entero.") from exc
+            if not 1 <= val <= 1440:
+                raise ValueError("El intervalo en minutos debe estar entre 1 y 1440 minutos.")
+            return val, "minutos", val
+
+        raw_h = rule.get("intervaloHoras")
+        try:
+            hours = int(raw_h if raw_h not in (None, "") else 4)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("El intervalo en horas debe ser un número entero.") from exc
+        if not 1 <= hours <= 24:
+            raise ValueError("El intervalo general debe estar entre 1 y 24 horas.")
+        return hours * 60, "horas", hours
+
+    @staticmethod
+    def _resolve_max_runs(rule: dict[str, Any]) -> int | None:
+        raw = rule.get("maxCorridas")
+        if raw in (None, ""):
+            raw = rule.get("maxEjecuciones")
+        if raw in (None, "", 0, "0"):
+            return None
+        try:
+            max_runs = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("El límite de corridas seguidas debe ser un número entero.") from exc
+        if not 1 <= max_runs <= 500:
+            raise ValueError("El límite de corridas debe estar entre 1 y 500.")
+        return max_runs
+
+    def start_interval_test_schedule(self, config_json: str | dict[str, Any]) -> dict[str, Any]:
+        # Inicia una serie dinámica de N corridas seguidas cada X minutos para pruebas y validación.
+        try:
+            cfg = json.loads(config_json) if isinstance(config_json, str) else config_json
+        except Exception as exc:
+            return {"status": "error", "message": f"No se pudo leer la configuración de prueba: {exc}"}
+        if not isinstance(cfg, dict):
+            return {"status": "error", "message": "Configuración inválida para prueba por intervalos."}
+
+        try:
+            interval_mins = int(cfg.get("intervaloMinutos") if cfg.get("intervaloMinutos") not in (None, "") else 10)
+            max_runs = int(cfg.get("maxCorridas") if cfg.get("maxCorridas") not in (None, "") else 4)
+            initial_delay = int(cfg.get("retrasoInicialSegundos") if cfg.get("retrasoInicialSegundos") not in (None, "") else 10)
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "Los minutos, cantidad de corridas y retraso inicial deben ser enteros."}
+
+        if not 1 <= interval_mins <= 1440:
+            return {"status": "error", "message": "El intervalo dinámico debe estar entre 1 y 1440 minutos."}
+        if not 1 <= max_runs <= 100:
+            return {"status": "error", "message": "La cantidad de corridas seguidas debe estar entre 1 y 100."}
+        if not 0 <= initial_delay <= 3600:
+            return {"status": "error", "message": "El retraso inicial debe estar entre 0 y 3600 segundos."}
+
+        today_dt = datetime.now()
+        fecha_desde = str(cfg.get("fechaDesde") or today_dt.replace(day=1).strftime("%Y-%m-%d"))
+        fecha_hasta = str(cfg.get("fechaHasta") or today_dt.strftime("%Y-%m-%d"))
+        try:
+            dt_desde = datetime.strptime(fecha_desde, "%Y-%m-%d").date()
+            dt_hasta = datetime.strptime(fecha_hasta, "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "Las fechas base para la prueba por intervalos no son válidas."}
+        if dt_desde > dt_hasta:
+            return {"status": "error", "message": "La fecha inicial debe ser anterior o igual a la fecha de corte."}
+
+        modo = str(cfg.get("modo") or "diaria")
+        incluir_hoy = bool(cfg.get("incluirHoy", modo in {"cierre", "rango"}))
+        descargar_sap = bool(cfg.get("descargarSap", False))
+        profile_ref = str(cfg.get("configuracionId") or cfg.get("id") or "prueba_intervalo")
+        profile_name = str(cfg.get("nombre") or f"Prueba cada {interval_mins} min ({max_runs}x)")
+
+        base_start = datetime.now() + timedelta(seconds=initial_delay)
+        jobs: list[dict[str, Any]] = []
+        for idx in range(max_runs):
+            run_at = base_start + timedelta(minutes=idx * interval_mins)
+            hora_lbl = run_at.strftime("%H:%M:%S" if run_at.second else "%H:%M")
+            jobs.append({
+                "fecha": run_at.strftime("%Y-%m-%d"),
+                "hora": hora_lbl,
+                "run_at": run_at,
+                "tipo": f"cada {interval_mins} min ({idx + 1}/{max_runs})",
+                "params": {
+                    "modo": modo,
+                    "fechaDesde": dt_desde.isoformat(),
+                    "fechaHasta": dt_hasta.isoformat(),
+                    "incluirHoy": incluir_hoy,
+                    "descargarSap": descargar_sap,
+                    "configuracionId": f"{profile_ref}:burst_{idx + 1}",
+                },
+            })
+
+        return self._activate_schedule_jobs(jobs, 0, profile_name)
+
     def start_profile_schedule(
         self,
         profile_json: str | dict[str, Any],
@@ -658,11 +760,10 @@ class BotBridge:
             try:
                 datetime.strptime(profile.get("horaInicioVentana") or "08:00", "%H:%M")
                 datetime.strptime(profile.get("horaFinVentana") or "18:00", "%H:%M")
-                global_interval = int(profile.get("intervaloHoras") or 4)
-            except (TypeError, ValueError):
-                return {"status": "error", "message": "Revisa la hora inicial, final y el intervalo general."}
-            if not 1 <= global_interval <= 24:
-                return {"status": "error", "message": "El intervalo general debe estar entre 1 y 24 horas."}
+                self._resolve_interval_spec(profile)
+                self._resolve_max_runs(profile)
+            except (TypeError, ValueError) as exc:
+                return {"status": "error", "message": str(exc) if "intervalo" in str(exc).lower() or "corrida" in str(exc).lower() else "Revisa la hora inicial, final y el intervalo general."}
 
         now = datetime.now()
         jobs: list[dict[str, Any]] = []
@@ -715,33 +816,34 @@ class BotBridge:
             if day_frequency not in {"diaria", "intervalo"}:
                 return {"status": "error", "message": f"El tipo “{tipo}” debe ejecutarse una vez al día o por intervalo."}
             hora_personalizada = assignment.get("horaPersonalizada", bool(assignment.get("hora")))
+            day_max_runs: int | None = None
             if day_frequency == "diaria":
                 default_time = rule.get("horaFija") if use_type_schedules else profile.get("horaFija")
                 scheduled_time = assignment.get("hora") if hora_personalizada else None
                 run_times = [scheduled_time or default_time or "06:00"]
             else:
+                target_rule = rule if use_type_schedules else profile
                 try:
-                    start_value = rule.get("horaInicioVentana") if use_type_schedules else profile.get("horaInicioVentana")
-                    end_value = rule.get("horaFinVentana") if use_type_schedules else profile.get("horaFinVentana")
-                    interval_value = rule.get("intervaloHoras") if use_type_schedules else profile.get("intervaloHoras")
-                    interval_hours = int(interval_value or 4)
+                    start_value = target_rule.get("horaInicioVentana")
+                    end_value = target_rule.get("horaFinVentana")
+                    step_minutes, _interval_unit, _interval_val = self._resolve_interval_spec(target_rule)
+                    day_max_runs = self._resolve_max_runs(target_rule)
                     start_time = datetime.strptime(
                         (assignment.get("hora") if hora_personalizada else None) or start_value or "08:00", "%H:%M"
                     ).time()
                     end_time = datetime.strptime(end_value or "18:00", "%H:%M").time()
-                except (TypeError, ValueError):
-                    return {"status": "error", "message": f"Revisa el intervalo y las horas definidas para {date_key}."}
-                if not 1 <= interval_hours <= 24:
-                    return {"status": "error", "message": f"El intervalo de {date_key} debe estar entre 1 y 24 horas."}
+                except (TypeError, ValueError) as exc:
+                    return {"status": "error", "message": f"{exc}" if "intervalo" in str(exc).lower() or "corrida" in str(exc).lower() else f"Revisa el intervalo y las horas definidas para {date_key}."}
                 if start_time > end_time:
                     return {"status": "error", "message": f"La hora inicial del {date_key} debe ser anterior o igual a la final."}
                 start_minutes = start_time.hour * 60 + start_time.minute
                 end_minutes = end_time.hour * 60 + end_time.minute
                 run_times = [
                     f"{minute // 60:02d}:{minute % 60:02d}"
-                    for minute in range(start_minutes, end_minutes + 1, interval_hours * 60)
+                    for minute in range(start_minutes, end_minutes + 1, step_minutes)
                 ]
 
+            day_added = 0
             for scheduled_time in run_times:
                 try:
                     run_at = datetime.strptime(f"{date_key} {scheduled_time}", "%Y-%m-%d %H:%M")
@@ -765,6 +867,9 @@ class BotBridge:
                         "configuracionId": f"{profile_id}:{date_key}",
                     },
                 })
+                day_added += 1
+                if day_max_runs is not None and day_added >= day_max_runs:
+                    break
 
         if not jobs:
             return {
@@ -784,6 +889,7 @@ class BotBridge:
             }
 
         now = datetime.now()
+        next_fmt = "%Y-%m-%d %H:%M:%S" if jobs[0]["run_at"].second else "%Y-%m-%d %H:%M"
         with self._schedule_lock:
             if self._scheduler_active:
                 return {"status": "ok", "active": True, **self.get_schedule_status(), "message": "Ya hay una programación en marcha."}
@@ -796,7 +902,7 @@ class BotBridge:
                 "active": True,
                 "profile_name": schedule_name,
                 "started_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                "next_run": jobs[0]["run_at"].strftime("%Y-%m-%d %H:%M"),
+                "next_run": jobs[0]["run_at"].strftime(next_fmt),
                 "current_run": None,
                 "last_run_at": None,
                 "last_run_status": None,
@@ -815,7 +921,7 @@ class BotBridge:
             )
             self._schedule_thread.start()
 
-        next_run = jobs[0]["run_at"].strftime("%Y-%m-%d %H:%M")
+        next_run = jobs[0]["run_at"].strftime(next_fmt)
         logger.info(
             "Programación '%s' iniciada: %d ejecución(es) futura(s); %d horario(s) pasado(s) omitido(s). Próxima: %s",
             schedule_name,
@@ -841,6 +947,7 @@ class BotBridge:
 
     def _run_schedule_worker(self) -> None:
         jobs = list(self._schedule_jobs)
+        schedule_name = str(self._schedule_status.get("profile_name") or "Programador")
         pending: list[dict[str, Any]] = []
         next_index = 0
         current_job: dict[str, Any] | None = None
@@ -909,7 +1016,10 @@ class BotBridge:
                 with self._schedule_lock:
                     self._schedule_status.update({
                         "active": True,
-                        "next_run": next_job["run_at"].strftime("%Y-%m-%d %H:%M") if next_job else None,
+                        "next_run": (
+                            next_job["run_at"].strftime("%Y-%m-%d %H:%M:%S" if next_job["run_at"].second else "%Y-%m-%d %H:%M")
+                            if next_job else None
+                        ),
                         "current_run": (
                             f'{current_job["fecha"]} {current_job["hora"]}'
                             if current_job is not None

@@ -2671,6 +2671,128 @@ class TestEltPipeline(unittest.TestCase):
             reset_pending_historial_export()
             conn_mod.set_engine(orig_eng)
 
+    def test_dynamic_minute_intervals_and_burst_runs(self):
+        from datetime import datetime, timedelta
+        from itacamba_reportes.ui.bridge import BotBridge
+
+        bridge = BotBridge()
+
+        # 1. Perfil global con intervalo dinamico en minutos (cada 10 min, max 4 corridas)
+        perfil_min = {
+            "id": "prueba_min",
+            "nombre": "Cada 10 min (4x)",
+            "frecuencia": "intervalo",
+            "intervaloUnidad": "minutos",
+            "intervaloMinutos": 10,
+            "maxCorridas": 4,
+            "horaInicioVentana": "08:00",
+            "horaFinVentana": "18:00",
+            "mesEjecucion": "2027-02",
+            "descargarSap": True,
+        }
+        cal_min = {
+            "id": "prueba_min",
+            "mes": "2027-02",
+            "asignaciones": {
+                "2027-02-15": {"tipo": "mes_actual", "incluirDia": False},
+            },
+        }
+        with patch.object(bridge, "_activate_schedule_jobs", return_value={"status": "started", "total": 4}) as mock_act:
+            res = bridge.start_profile_schedule(perfil_min, cal_min)
+        self.assertEqual(res["status"], "started")
+        jobs_min = mock_act.call_args[0][0]
+        self.assertEqual([j["hora"] for j in jobs_min], ["08:00", "08:10", "08:20", "08:30"])
+        self.assertTrue(all(j["params"]["descargarSap"] for j in jobs_min))
+
+        # 2. Reglas por tipo combinando diaria + intervalo de 20 min con limite 3x
+        perfil_mix = {
+            "id": "mix_min",
+            "nombre": "Mix Minutos",
+            "frecuencia": "diaria",
+            "usarHorarioPorTipo": True,
+            "horariosPorTipo": {
+                "mes_actual": {"frecuencia": "diaria", "horaFija": "06:30"},
+                "cierre": {
+                    "frecuencia": "intervalo",
+                    "intervaloUnidad": "minutos",
+                    "intervaloMinutos": 20,
+                    "maxCorridas": 3,
+                    "horaInicioVentana": "18:00",
+                    "horaFinVentana": "22:00",
+                },
+            },
+            "mesEjecucion": "2027-02",
+        }
+        cal_mix = {
+            "id": "mix_min",
+            "mes": "2027-02",
+            "asignaciones": {
+                "2027-02-15": {"tipo": "mes_actual", "incluirDia": False},
+                "2027-02-28": {"tipo": "cierre", "incluirDia": True},
+            },
+        }
+        with patch.object(bridge, "_activate_schedule_jobs", return_value={"status": "started", "total": 4}) as mock_mix:
+            res_mix = bridge.start_profile_schedule(perfil_mix, cal_mix)
+        self.assertEqual(res_mix["status"], "started")
+        jobs_mix = mock_mix.call_args[0][0]
+        self.assertEqual(
+            [(j["fecha"], j["hora"]) for j in jobs_mix],
+            [("2027-02-15", "06:30"), ("2027-02-28", "18:00"), ("2027-02-28", "18:20"), ("2027-02-28", "18:40")],
+        )
+
+        # 3. Validaciones de rango para minutos y maxCorridas
+        bad_min = dict(perfil_min, intervaloMinutos=0)
+        self.assertEqual(bridge.start_profile_schedule(bad_min, cal_min)["status"], "error")
+        bad_cap = dict(perfil_min, maxCorridas=501)
+        self.assertEqual(bridge.start_profile_schedule(bad_cap, cal_min)["status"], "error")
+
+        # 4. Serie rapida por minutos (start_interval_test_schedule)
+        with patch.object(bridge, "_activate_schedule_jobs", return_value={"status": "started", "total": 4}) as mock_burst:
+            burst_res = bridge.start_interval_test_schedule({
+                "nombre": "Validacion 4 corridas",
+                "intervaloMinutos": 20,
+                "maxCorridas": 4,
+                "retrasoInicialSegundos": 30,
+                "modo": "diaria",
+                "fechaDesde": "2026-12-01",
+                "fechaHasta": "2026-12-03",
+                "incluirHoy": False,
+                "descargarSap": True,
+            })
+        self.assertEqual(burst_res["status"], "started")
+        burst_jobs = mock_burst.call_args[0][0]
+        self.assertEqual(len(burst_jobs), 4)
+        for idx in range(1, 4):
+            self.assertEqual(burst_jobs[idx]["run_at"] - burst_jobs[idx - 1]["run_at"], timedelta(minutes=20))
+        self.assertTrue(all(j["params"]["descargarSap"] for j in burst_jobs))
+
+        # 5. UI HTML contiene los controles dinamicos por minutos y serie de prueba
+        html = (Path(__file__).resolve().parents[1] / "src" / "itacamba_reportes" / "ui" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("start_interval_test_schedule", html)
+        self.assertIn("intervaloUnidad", html)
+        self.assertIn("intervaloMinutos", html)
+        self.assertIn("maxCorridas", html)
+
+        bad_burst = bridge.start_interval_test_schedule({"intervaloMinutos": 0, "maxCorridas": 4})
+        self.assertEqual(bad_burst["status"], "error")
+
+        # 6. Worker secuencial despacha corridas en el hilo sin NameError al reportar errores
+        with patch.object(bridge, "start_pipeline", return_value={"status": "error", "message": "Fallo simulado"}) as m_start, \
+             patch("itacamba_reportes.core.notifications.notify_error_alert_from_env") as m_mail:
+            real_burst = bridge.start_interval_test_schedule({
+                "nombre": "Worker Burst",
+                "intervaloMinutos": 1,
+                "maxCorridas": 1,
+                "retrasoInicialSegundos": 0,
+            })
+            self.assertEqual(real_burst["status"], "started")
+            if bridge._schedule_thread is not None:
+                bridge._schedule_thread.join(timeout=3.0)
+            self.assertEqual(m_start.call_count, 1)
+            self.assertEqual(m_mail.call_count, 1)
+            self.assertEqual(m_mail.call_args.kwargs.get("profile_name"), "Worker Burst")
+            self.assertFalse(bridge.get_schedule_status()["active"])
+
 
 if __name__ == "__main__":
     unittest.main()
