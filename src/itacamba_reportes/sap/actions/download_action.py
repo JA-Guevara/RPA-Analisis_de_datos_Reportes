@@ -12,7 +12,11 @@ from itacamba_reportes.sap.selectors import (
     SelectoresSAP,
 )
 from itacamba_reportes.sap.session import SapSessionManager
-from itacamba_reportes.sap.win_dialogs import SapSecurityWatchdog, close_excel_workbook_by_name
+from itacamba_reportes.sap.win_dialogs import (
+    SapSecurityWatchdog,
+    close_excel_workbook_by_name,
+    get_running_excel_pids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,8 +260,9 @@ def execute_download_report(
     ]
     candidate_paths = [d / name for d in search_dirs for name in name_variants] + [Path(config.export_filename)]
     found_file: Path | None = None
+    pre_export_excel_pids = get_running_excel_pids()
 
-    with SapSecurityWatchdog(remember_decision=True):
+    with SapSecurityWatchdog(remember_decision=True, excel_pids_before=pre_export_excel_pids):
         try:
             logger.info("Iniciando exportación a Excel en SAP (sendVKey 43 / Menú)...")
             filename_base = Path(config.export_filename).stem
@@ -322,7 +327,12 @@ def execute_download_report(
         )
 
     # Cerrar automaticamente el libro Excel que SAP pudo haber abierto para liberar bloqueos
-    close_excel_workbook_by_name([found_file.name, target_name, *name_variants], wait_timeout=3.0)
+    spawned_excel_pids = get_running_excel_pids() - pre_export_excel_pids
+    close_excel_workbook_by_name(
+        [found_file.name, target_name, *name_variants],
+        wait_timeout=4.5,
+        spawned_pids=spawned_excel_pids,
+    )
 
     if config.target_dir:
         target_dir = Path(config.target_dir)
@@ -336,13 +346,19 @@ def execute_download_report(
                 except PermissionError:
                     if attempt == 2:
                         raise
-                    close_excel_workbook_by_name([found_file.name, target_name, *name_variants], wait_timeout=1.5)
+                    spawned_excel_pids = get_running_excel_pids() - pre_export_excel_pids
+                    close_excel_workbook_by_name(
+                        [found_file.name, target_name, *name_variants],
+                        wait_timeout=1.5,
+                        spawned_pids=spawned_excel_pids,
+                    )
                     time.sleep(0.5)
         out_path = dest
     else:
         out_path = found_file
 
-    close_excel_workbook_by_name([out_path.name, target_name], wait_timeout=0.0)
+    spawned_excel_pids = get_running_excel_pids() - pre_export_excel_pids
+    close_excel_workbook_by_name([out_path.name, target_name], wait_timeout=0.0, spawned_pids=spawned_excel_pids)
     logger.info("Descarga parametrizada de %s finalizada: %s", config.transaction, out_path)
     return out_path
 

@@ -1596,6 +1596,78 @@ class TestEltPipeline(unittest.TestCase):
         wb_gd20.Close.assert_called_once_with(SaveChanges=False)
         app_only.Quit.assert_called_once()
 
+    def test_win_dialogs_closes_m365_auth_modal_and_blocked_spawned_excel(self):
+        from itacamba_reportes.sap.win_dialogs import (
+            close_excel_workbook_by_name,
+            dismiss_excel_blocking_dialogs,
+        )
+
+        # 1. Cierra modal M365 en proceso (NUIDialog) y diálogo externo WAM con GW_OWNER -> XLMAIN, sin tocar Chrome
+        posted_closes: list[int] = []
+        win_specs = {
+            501: ("GD20.xlsx - Excel", "XLMAIN", 2222, 0),
+            502: ("Iniciar sesión", "NUIDialog", 2222, 501),
+            503: ("Cuenta de Microsoft", "CredentialDialogXamlHost", 8888, 501),
+            504: ("Sign in - Google Chrome", "Chrome_WidgetWin_1", 9999, 0),
+            505: ("Presupuesto.xlsx - Excel", "XLMAIN", 1111, 0),
+        }
+        fake_w32con = SimpleNamespace(GW_OWNER=4, WM_CLOSE=0x0010)
+        fake_w32gui = SimpleNamespace(
+            IsWindowVisible=lambda h: h in win_specs,
+            GetWindowText=lambda h: win_specs[h][0],
+            GetClassName=lambda h: win_specs[h][1],
+            GetWindow=lambda h, cmd: win_specs[h][3] if cmd == fake_w32con.GW_OWNER else 0,
+            EnumWindows=lambda cb, extra: [cb(h, extra) for h in win_specs],
+            PostMessage=lambda h, msg, w, l: posted_closes.append(h) if msg == fake_w32con.WM_CLOSE else None,
+        )
+        fake_w32proc = SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, win_specs[h][2]))
+
+        with patch.dict(
+            sys.modules,
+            {"win32con": fake_w32con, "win32gui": fake_w32gui, "win32process": fake_w32proc},
+        ), patch("itacamba_reportes.sap.win_dialogs.get_running_excel_pids", return_value={1111, 2222}):
+            dismissed = dismiss_excel_blocking_dialogs(candidate_pids={2222})
+
+        self.assertEqual(dismissed, 2)
+        self.assertEqual(set(posted_closes), {502, 503})
+        self.assertNotIn(504, posted_closes)
+        self.assertNotIn(501, posted_closes)
+
+        # 2. Si COM falla por modal y tras cerrarlo COM responde, cierra por COM sin matar el proceso
+        com_calls = {"n": 0}
+
+        def _com_after_dismiss(_names, _stems):
+            com_calls["n"] += 1
+            return 0 if com_calls["n"] == 1 else 1
+
+        with patch("itacamba_reportes.sap.win_dialogs._close_matching_excel_once", side_effect=_com_after_dismiss), \
+             patch("itacamba_reportes.sap.win_dialogs.dismiss_excel_blocking_dialogs", return_value=1) as m_dismiss, \
+             patch("itacamba_reportes.sap.win_dialogs._terminate_pid") as m_kill, \
+             patch("itacamba_reportes.sap.win_dialogs.time.sleep", return_value=None):
+            res_com = close_excel_workbook_by_name(["GD20.xlsx"], wait_timeout=1.0, spawned_pids={2222})
+
+        self.assertEqual(res_com, 1)
+        m_dismiss.assert_called()
+        m_kill.assert_not_called()
+
+        # 3. Si COM sigue colgado en auth M365, envia WM_CLOSE y termina SOLO el PID recién lanzado (2222), nunca 1111
+        posted_closes.clear()
+        with patch.dict(
+            sys.modules,
+            {"win32con": fake_w32con, "win32gui": fake_w32gui, "win32process": fake_w32proc},
+        ), \
+             patch("itacamba_reportes.sap.win_dialogs._close_matching_excel_once", return_value=0), \
+             patch("itacamba_reportes.sap.win_dialogs._has_excel_window", return_value=True), \
+             patch("itacamba_reportes.sap.win_dialogs.get_running_excel_pids", return_value={1111, 2222}), \
+             patch("itacamba_reportes.sap.win_dialogs._terminate_pid", return_value=True) as m_kill2, \
+             patch("itacamba_reportes.sap.win_dialogs.time.sleep", return_value=None):
+            res_forced = close_excel_workbook_by_name(["GD20.xlsx"], wait_timeout=0.5, spawned_pids={2222})
+
+        self.assertGreaterEqual(res_forced, 1)
+        self.assertIn(501, posted_closes)
+        self.assertNotIn(505, posted_closes)
+        m_kill2.assert_called_once_with(2222)
+
     def test_segmented_routes_env_reader_and_io_resolution(self):
         from itacamba_reportes.core.io.reader import FastExcelReader
         from itacamba_reportes.core.settings import EnvConfig, SEPARATED_ROUTE_KEYS
