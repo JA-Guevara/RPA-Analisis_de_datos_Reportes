@@ -384,8 +384,8 @@ class TestEltPipeline(unittest.TestCase):
         py_files = sorted(f.name for f in alembic_versions_dir.glob("*.py") if not f.name.startswith("__"))
         self.assertEqual(
             py_files,
-            ["0001_baseline_esquema_inicial_elt.py", "0002_capas_mensual_historica.py"],
-            f"Versiones de Alembic inesperadas: {py_files}",
+            ["0001_baseline_esquema_inicial_elt.py"],
+            f"Debe existir una unica migracion baseline consolidada: {py_files}",
         )
 
         cfg = Config(str(EnvConfig.PROJECT_ROOT / "alembic.ini"))
@@ -393,7 +393,7 @@ class TestEltPipeline(unittest.TestCase):
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
         self.assertEqual(len(heads), 1)
-        self.assertEqual(heads[0], "0002_capas_mensual_historica")
+        self.assertEqual(heads[0], "0001_baseline")
 
         # Verificar que la generacion offline de SQL para upgrade head funciona sin errores
         res = subprocess.run(
@@ -410,7 +410,7 @@ class TestEltPipeline(unittest.TestCase):
         self.assertIn("CREATE TABLE hist_despacho_bi", res.stdout)
         self.assertIn("CREATE TABLE etl_period_control", res.stdout)
         self.assertIn("CREATE TABLE pipeline_executions", res.stdout)
-        self.assertIn("0002_capas_mensual_historica", res.stdout)
+        self.assertIn("0001_baseline", res.stdout)
 
     def test_column_mappings_export(self):
         from itacamba_reportes.core.io.column_mappings import (
@@ -476,15 +476,11 @@ class TestEltPipeline(unittest.TestCase):
             @staticmethod
             def f(x): return x
 
-        for mod_name, mig_path in (
-            ("baseline", "alembic/versions/0001_baseline_esquema_inicial_elt.py"),
-            ("capas", "alembic/versions/0002_capas_mensual_historica.py"),
-        ):
-            spec = importlib.util.spec_from_file_location(mod_name, mig_path)
-            mig_mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mig_mod)
-            mig_mod.op = MockOp()
-            mig_mod.upgrade()
+        spec = importlib.util.spec_from_file_location("baseline", "alembic/versions/0001_baseline_esquema_inicial_elt.py")
+        mig_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mig_mod)
+        mig_mod.op = MockOp()
+        mig_mod.upgrade()
 
         self.assertEqual(len(created_tables), 21)
         self.assertEqual(len(Base.metadata.tables), 21)
