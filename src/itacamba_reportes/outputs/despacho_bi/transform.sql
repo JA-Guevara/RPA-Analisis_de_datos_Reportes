@@ -1,12 +1,10 @@
 -- ====================================================================
--- Slice: DESPACHO BI
--- Transformación: int_query -> int_despacho_bi (Acumulado real)
+-- Slice: DESPACHO BI (Capa mensual volátil)
+-- Transformación: int_query -> int_despacho_bi (mes en curso)
 -- ====================================================================
 
--- 1. Eliminar únicamente los registros del mes que vamos a cargar para no duplicar
-DELETE FROM [int_despacho_bi] 
-WHERE mes IN (SELECT DISTINCT mes FROM [int_query])
-  AND anio IN (SELECT DISTINCT anio FROM [int_query]);
+-- 1. Limpiar tabla mensual volátil en cada corrida (cálculo limpio acumulado)
+DELETE FROM [int_despacho_bi];
 
 -- 2. Insertar los despachos enriquecidos con cruces en BD
 WITH ref_cen AS (

@@ -11,6 +11,7 @@ from itacamba_reportes.core.db.base import Base
 from itacamba_reportes.core.db.connection import get_engine
 from itacamba_reportes.core.settings import EnvConfig
 from itacamba_reportes.core.audit.tracker import PipelineExecutionModel
+from itacamba_reportes.core.audit.period_control import PeriodControlModel
 from itacamba_reportes.inputs.referencias.models import (
     CenterRefModel,
     ChannelRefModel,
@@ -24,8 +25,8 @@ from itacamba_reportes.inputs.cartera.models import CustomerStgModel, CustomerIn
 from itacamba_reportes.inputs.query.models import QueryStgModel, QueryIntModel
 from itacamba_reportes.inputs.proyeccion.models import ProyeccionStgModel
 from itacamba_reportes.inputs.gd20.models import Gd20StgModel, Gd20IntModel
-from itacamba_reportes.outputs.ventas_bi.models import SalesBiIntModel
-from itacamba_reportes.outputs.despacho_bi.models import DispatchBiIntModel
+from itacamba_reportes.outputs.ventas_bi.models import SalesBiHistModel, SalesBiIntModel
+from itacamba_reportes.outputs.despacho_bi.models import DispatchBiHistModel, DispatchBiIntModel
 from itacamba_reportes.outputs.despacho_mes.models import DispatchMonthIntModel
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,55 @@ def sync_table_indexes() -> None:
                 idx.create(bind=eng, checkfirst=True)
 
 
+def sync_table_views() -> None:
+    from sqlalchemy import inspect, text
+
+    eng = get_engine()
+    insp = inspect(eng)
+    is_sqlite = eng.dialect.name == "sqlite"
+
+    sales_cols = [
+        c.name
+        for c in SalesBiHistModel.__table__.columns
+        if c.name not in ("id", "created_at", "updated_at")
+    ]
+    disp_cols = [
+        c.name
+        for c in DispatchBiHistModel.__table__.columns
+        if c.name not in ("id", "created_at", "updated_at")
+    ]
+
+    views = [
+        ("vw_ventas_bi", "hist_ventas_bi", "int_ventas_bi", sales_cols, " AND m.is_current = 1"),
+        ("vw_despacho_bi", "hist_despacho_bi", "int_despacho_bi", disp_cols, ""),
+    ]
+
+    with eng.begin() as conn:
+        for view_name, hist_tbl, mes_tbl, cols, mes_extra_where in views:
+            if not (insp.has_table(hist_tbl) and insp.has_table(mes_tbl)):
+                continue
+            h_list = ", ".join(f"h.[{c}]" for c in cols)
+            m_list = ", ".join(f"m.[{c}]" for c in cols)
+            if is_sqlite:
+                conn.execute(text(f"DROP VIEW IF EXISTS [{view_name}]"))
+            else:
+                conn.execute(
+                    text(f"IF OBJECT_ID('{view_name}', 'V') IS NOT NULL DROP VIEW [{view_name}]")
+                )
+            mes_where = " WHERE 1=1" + mes_extra_where if mes_extra_where else ""
+            view_sql = (
+                f"CREATE VIEW [{view_name}] AS "
+                f"SELECT {h_list} FROM [{hist_tbl}] h "
+                f"WHERE NOT EXISTS ("
+                f"SELECT 1 FROM [{mes_tbl}] m "
+                f"WHERE m.anio = h.anio AND m.mes = h.mes{mes_extra_where}"
+                f") "
+                f"UNION ALL "
+                f"SELECT {m_list} FROM [{mes_tbl}] m{mes_where}"
+            )
+            conn.execute(text(view_sql))
+
+
 def ensure_all_tables_exist() -> None:
     from sqlalchemy import inspect
     eng = get_engine()
@@ -100,6 +150,7 @@ def ensure_all_tables_exist() -> None:
         logger.info("Tablas creadas exitosamente.")
     sync_table_columns()
     sync_table_indexes()
+    sync_table_views()
 
 
 def upgrade_db(reset_alembic: bool = False) -> None:
@@ -163,8 +214,14 @@ def truncate_all_tables(reset_state: bool = True) -> list[str]:
 def drop_all_tables(reset_state: bool = True) -> list[str]:
     from sqlalchemy import inspect, text
     eng = get_engine()
+    is_sqlite = eng.dialect.name == "sqlite"
     dropped = []
     with eng.begin() as conn:
+        for view_name in ("vw_ventas_bi", "vw_despacho_bi"):
+            if is_sqlite:
+                conn.execute(text(f"DROP VIEW IF EXISTS [{view_name}]"))
+            else:
+                conn.execute(text(f"IF OBJECT_ID('{view_name}', 'V') IS NOT NULL DROP VIEW [{view_name}]"))
         insp = inspect(conn)
         for table in reversed(Base.metadata.sorted_tables):
             if insp.has_table(table.name):

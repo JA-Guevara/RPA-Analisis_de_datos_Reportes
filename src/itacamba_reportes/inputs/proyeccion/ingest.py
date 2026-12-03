@@ -9,9 +9,9 @@ from itacamba_reportes.core.db.bulk import bulk_insert_df
 from itacamba_reportes.core.io.reader import (
     MissingColumnsError,
     SheetNotFoundError,
-    find_matching_excel_files,
     list_excel_sheets,
     read_excel_sheet,
+    resolve_excel_input,
 )
 from itacamba_reportes.core.settings import EnvConfig
 from itacamba_reportes.inputs.proyeccion.models import ProyeccionStgModel
@@ -20,15 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_proyeccion_path() -> Path:
-    fixed_dir = EnvConfig.require_fixed_inputs_path()
-    matches = find_matching_excel_files(fixed_dir, "PROYECCION-SEMANAL.xlsx")
-    if matches:
-        return matches[0]
-    wildcard_matches = find_matching_excel_files(fixed_dir, "*PROYECCION*SEMANAL*.xlsx")
-    if wildcard_matches:
-        return wildcard_matches[0]
-    raise FileNotFoundError(
-        f"No se encontró PROYECCION-SEMANAL (.xlsx/.xls) en PATH_INSUMOS_FIJOS ({fixed_dir})"
+    return resolve_excel_input(
+        EnvConfig.require_proyeccion_path(),
+        ("PROYECCION-SEMANAL.xlsx", "*PROYECCION*SEMANAL*.xlsx"),
+        env_label="PROYECCION-SEMANAL",
     )
 
 

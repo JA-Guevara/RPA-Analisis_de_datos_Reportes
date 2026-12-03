@@ -364,23 +364,34 @@ def execute_download_all_sap(
     mgr = session_manager or SapSessionManager()
     logger.info("Iniciando ciclo unificado de descargas SAP (GD20 y Query)...")
 
+    if target_dir is not None:
+        gd20_dir = Path(target_dir)
+        gd20_name: str | None = None
+        query_dir = Path(target_dir)
+        query_name: str | None = None
+    else:
+        gd20_dir, gd20_name = EnvConfig.resolve_sap_gd20_target()
+        query_dir, query_name = EnvConfig.resolve_sap_query_target()
+
+    gd20_dir.mkdir(parents=True, exist_ok=True)
+    query_dir.mkdir(parents=True, exist_ok=True)
+
     # 1. Asegurar conexion y login una sola vez
     mgr.ensure_connected_and_ready(auto_launch=True)
-
-    dest_dir = Path(target_dir) if target_dir else EnvConfig.require_dynamic_inputs_path()
-    dest_dir.mkdir(parents=True, exist_ok=True)
 
     results: dict[str, Path] = {}
 
     try:
         # 2. Descarga GD20 (Mes/año en curso o indicado)
         cfg_gd20 = CONFIG_GD20.to_download_config(
-            target_dir=dest_dir,
+            target_dir=gd20_dir,
             period_override=period_gd20,
             period_high_override=period_high_gd20,
             year_override=year_gd20,
             year_high_override=year_high_gd20,
         )
+        if gd20_name:
+            cfg_gd20.export_filename = gd20_name
         logger.info(
             "--> [1/2] Ejecutando descarga GD20 (Ejercicio: %s%s, Períodos: %s a %s)...",
             cfg_gd20.year_low,
@@ -394,10 +405,12 @@ def execute_download_all_sap(
 
         # 3. Descarga Query (3 meses atras siempre)
         cfg_query = CONFIG_QUERY.to_download_config(
-            target_dir=dest_dir,
+            target_dir=query_dir,
             date_from_override=date_from_query,
             date_to_override=date_to_query,
         )
+        if query_name:
+            cfg_query.export_filename = query_name
         logger.info("--> [2/2] Ejecutando descarga Query ZVCSD381 (Rango: %s a %s)...", cfg_query.date_from, cfg_query.date_to)
         path_query = execute_download_report(mgr, cfg_query)
         results["query"] = path_query

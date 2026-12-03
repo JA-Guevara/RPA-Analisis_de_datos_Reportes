@@ -1102,12 +1102,12 @@
                   <h2 x-text="g.titulo"></h2>
                   <p x-text="g.ayuda"></p>
                 </div>
-                <button type="button" class="btn btn-sm" @click="abrirCarpeta(g.clave)" :title="'Abrir en Explorador: ' + (rutas[g.clave] || '')">
+                <button type="button" class="btn btn-sm" @click="abrirCarpeta(claveGrupoActiva(g))" :title="'Abrir en Explorador: ' + rutaGrupo(g)">
                   <span x-html="icono('folder')"></span> Abrir
                 </button>
               </div>
               <div class="card-b" style="padding-bottom:8px">
-                <div class="path" x-text="rutas[g.clave] || 'Ruta no configurada'"></div>
+                <div class="path" x-text="rutaGrupo(g)"></div>
               </div>
               <div class="list">
                 <template x-for="e in esperadosDe(g)" :key="e.patron">
@@ -1234,7 +1234,7 @@
                 <!-- Footer de la Card -->
                 <div class="card-b" style="padding-top:0">
                   <div class="row between" style="border-top:1px solid var(--line-soft); padding-top:12px; gap:8px">
-                    <span class="hint mono" style="word-break:break-all" x-text="'Ruta: ' + (rutas.PATH_INSUMOS_DINAMICOS ? rutas.PATH_INSUMOS_DINAMICOS.replace(/[\\/]+$/, '') + '\\' : 'Sin PATH_INSUMOS_DINAMICOS en .env → ') + t.destino"></span>
+                    <span class="hint mono" style="word-break:break-all" x-text="'Ruta: ' + rutaSapDestino(t)"></span>
                     <button type="button" class="btn btn-primary btn-sm" @click="descargarSap(t)" :disabled="descargaSapInvalida(t)">
                       <span x-html="icono('download')"></span> Descargar
                     </button>
@@ -1252,11 +1252,15 @@
       <section x-show="vista === 'reportes'" x-cloak class="stack" aria-labelledby="t-rep">
         <h2 id="t-rep" class="sr-only">Reportes</h2>
 
-        <div class="row between">
-          <span class="path" x-text="rutas.PATH_REPORTES_SALIDA || 'Carpeta de reportes no configurada'"></span>
+        <div class="row between" style="flex-wrap:wrap; gap:8px">
+          <div class="stack" style="gap:4px">
+            <span class="path" x-text="'Mensuales: ' + (rutas.PATH_OUT_VENTAS || rutas.PATH_REPORTES_SALIDA || 'No configurado') + (rutas.PATH_OUT_DESPACHO_MES ? ' | ' + rutas.PATH_OUT_DESPACHO_MES : '')"></span>
+            <span class="path" x-text="'Histórico: ' + (rutas.PATH_HISTORIAL_VENTAS || rutas.PATH_INSUMOS_FIJOS || 'No configurado')"></span>
+          </div>
           <div class="row">
             <button type="button" class="btn btn-sm" @click="recargar()"><span x-html="icono('refresh')"></span> Actualizar lista</button>
-            <button type="button" class="btn btn-sm" @click="abrirCarpeta('PATH_REPORTES_SALIDA')"><span x-html="icono('folder')"></span> Abrir carpeta física</button>
+            <button type="button" class="btn btn-sm" @click="abrirCarpeta(rutas.PATH_OUT_VENTAS ? 'PATH_OUT_VENTAS' : 'PATH_REPORTES_SALIDA')"><span x-html="icono('folder')"></span> Abrir Salida</button>
+            <button type="button" class="btn btn-sm" @click="abrirCarpeta(rutas.PATH_HISTORIAL_VENTAS ? 'PATH_HISTORIAL_VENTAS' : 'PATH_INSUMOS_FIJOS')"><span x-html="icono('folder')"></span> Abrir Histórico</button>
           </div>
         </div>
 
@@ -2023,9 +2027,14 @@ function hoyISO(delta = 0) {
 
 const DEMO = {
   paths: {
-    PATH_INSUMOS_FIJOS: 'C:\\Ejemplo\\Itacamba\\fijos',
-    PATH_INSUMOS_DINAMICOS: 'C:\\Ejemplo\\Itacamba\\dinamicos',
-    PATH_REPORTES_SALIDA: 'C:\\Ejemplo\\Itacamba\\reports',
+    PATH_IN_REFERENCIAS: 'C:\\Ejemplo\\Itacamba\\fijos\\REFERENCIAS.xlsx',
+    PATH_IN_PROYECCION: 'C:\\Ejemplo\\Itacamba\\fijos\\PROYECCION-SEMANAL.xlsx',
+    PATH_IN_CARTERA: 'C:\\Ejemplo\\Itacamba\\dinamicos',
+    PATH_IN_GD20: 'C:\\Ejemplo\\Itacamba\\dinamicos\\GD20.xlsx',
+    PATH_IN_QUERY: 'C:\\Ejemplo\\Itacamba\\dinamicos\\QUERY.xlsx',
+    PATH_HISTORIAL_VENTAS: 'C:\\Ejemplo\\Itacamba\\fijos\\HISTORIAL VENTAS.xlsx',
+    PATH_OUT_VENTAS: 'C:\\Ejemplo\\Itacamba\\reports\\VENTAS.xlsx',
+    PATH_OUT_DESPACHO_MES: 'C:\\Ejemplo\\Itacamba\\reports\\DESPACHO_MES.xlsx',
   },
   archivos_fijos: [
     { nombre: 'REFERENCIAS.xlsx', tamano: '21.2 KB', modificado: haceDias(9), hojas: ['Almacen', 'Centros', 'Material', 'Equipo'] },
@@ -2038,9 +2047,9 @@ const DEMO = {
     { nombre: 'CARTERA.xlsx', tamano: '9.61 MB', modificado: haceDias(3), hojas: ['Q_VCBO_ZSDI_I03_CAD_CLIENTE_000'] },
   ],
   archivos_reportes: [
-    { nombre: 'VENTAS_BI.xlsx', tamano: '1.21 MB', modificado: haceDias(0), hojas: ['Data'] },
-    { nombre: 'DESPACHO_BI.xlsx', tamano: '0.88 MB', modificado: haceDias(0), hojas: ['Data'] },
+    { nombre: 'VENTAS.xlsx', tamano: '1.45 MB', modificado: haceDias(0), hojas: ['VENTAS BI', 'DESPACHOS BI'] },
     { nombre: 'DESPACHO_MES.xlsx', tamano: '0.74 MB', modificado: haceDias(0), hojas: ['Data'] },
+    { nombre: 'HISTORIAL VENTAS.xlsx', tamano: '4.15 MB', modificado: haceDias(2), hojas: ['VENTAS', 'DESPACHOS'] },
   ],
   env_vars: [
     { clave: 'SAP_LOGON_PATH', valor: 'C:\\Program Files (x86)\\SAP\\FrontEnd\\SAPgui\\saplogon.exe', descripcion: 'Ruta al ejecutable SAP Logon', categoria: 'sap', esSecreto: false, activa: true },
@@ -2054,9 +2063,14 @@ const DEMO = {
     { clave: 'DB_NAME', valor: 'Reportes_Itacamba', descripcion: 'Base de datos de producción', categoria: 'db', esSecreto: false, activa: true },
     { clave: 'DB_USER', valor: 'sa_bot', descripcion: 'Usuario SQL Server', categoria: 'db', esSecreto: false, activa: true },
     { clave: 'DB_PASSWORD', valor: 'demo', descripcion: 'Contraseña SQL Server', categoria: 'db', esSecreto: true, activa: true },
-    { clave: 'PATH_INSUMOS_FIJOS', valor: 'C:\\Ejemplo\\Itacamba\\fijos', descripcion: 'Carpeta de insumos fijos (Referencias, Proyección)', categoria: 'rutas', esSecreto: false, activa: true },
-    { clave: 'PATH_INSUMOS_DINAMICOS', valor: 'C:\\Ejemplo\\Itacamba\\dinamicos', descripcion: 'Carpeta de insumos diarios (GD20, QUERY, CARTERA)', categoria: 'rutas', esSecreto: false, activa: true },
-    { clave: 'PATH_REPORTES_SALIDA', valor: 'C:\\Ejemplo\\Itacamba\\reports', descripcion: 'Destino de los reportes BI generados', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_IN_REFERENCIAS', valor: 'C:\\Ejemplo\\Itacamba\\fijos\\REFERENCIAS.xlsx', descripcion: 'Ruta de entrada REFERENCIAS.xlsx', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_IN_PROYECCION', valor: 'C:\\Ejemplo\\Itacamba\\fijos\\PROYECCION-SEMANAL.xlsx', descripcion: 'Ruta de entrada PROYECCION-SEMANAL.xlsx', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_IN_CARTERA', valor: 'C:\\Ejemplo\\Itacamba\\dinamicos', descripcion: 'Ruta de entrada CARTERA (.xls/.xlsx)', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_IN_GD20', valor: 'C:\\Ejemplo\\Itacamba\\dinamicos\\GD20.xlsx', descripcion: 'Ruta de descarga SAP y lectura GD20', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_IN_QUERY', valor: 'C:\\Ejemplo\\Itacamba\\dinamicos\\QUERY.xlsx', descripcion: 'Ruta de descarga SAP y lectura QUERY ZVCSD381', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_HISTORIAL_VENTAS', valor: 'C:\\Ejemplo\\Itacamba\\fijos\\HISTORIAL VENTAS.xlsx', descripcion: 'Histórico consolidado mes a mes (VENTAS y DESPACHOS)', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_OUT_VENTAS', valor: 'C:\\Ejemplo\\Itacamba\\reports\\VENTAS.xlsx', descripcion: 'Reporte mensual VENTAS.xlsx (VENTAS BI + DESPACHOS BI)', categoria: 'rutas', esSecreto: false, activa: true },
+    { clave: 'PATH_OUT_DESPACHO_MES', valor: 'C:\\Ejemplo\\Itacamba\\reports\\DESPACHO_MES.xlsx', descripcion: 'Reporte mensual DESPACHO_MES.xlsx', categoria: 'rutas', esSecreto: false, activa: true },
   ],
   execution_profiles: [
     {
@@ -2246,25 +2260,24 @@ document.addEventListener('alpine:init', () => {
     filtroLog: 'todo',
     seguirLog: true,
     rutas: {},
-    archivos: { PATH_INSUMOS_FIJOS: [], PATH_INSUMOS_DINAMICOS: [], PATH_REPORTES_SALIDA: [] },
+    archivos: { PATH_INSUMOS_FIJOS: [], PATH_INSUMOS_DINAMICOS: [], PATH_REPORTES_SALIDA: [], POR_CLAVE: {} },
     gruposArchivos: [
-      { clave: 'PATH_INSUMOS_FIJOS', titulo: 'Archivos Fijos del Área', ayuda: 'Gestionados por el área comercial y logística.', vigenciaDias: 45,
+      { clave: 'PATH_INSUMOS_FIJOS', titulo: 'Insumos Fijos e Histórico', ayuda: 'Maestros e histórico consolidado mes a mes.', vigenciaDias: 45,
         esperados: [
-          { patron: 'REFERENCIAS', origen: 'Referencias y maestros del área' },
-          { patron: 'PROYECCION-SEMANAL', origen: 'Proyección semanal ajustada' },
-          { patron: 'HISTORIAL VENTAS', origen: 'Histórico de despachos y ventas' },
+          { patron: 'REFERENCIAS', origen: 'Referencias y maestros del área', claveRuta: 'PATH_IN_REFERENCIAS' },
+          { patron: 'PROYECCION-SEMANAL', origen: 'Proyección semanal ajustada', claveRuta: 'PATH_IN_PROYECCION' },
+          { patron: 'HISTORIAL VENTAS', origen: 'Histórico consolidado (VENTAS + DESPACHOS)', claveRuta: 'PATH_HISTORIAL_VENTAS' },
         ] },
       { clave: 'PATH_INSUMOS_DINAMICOS', titulo: 'Descargas Diarias (Insumos)', ayuda: 'Descargas de SAP y correo para la corrida diaria.', vigenciaDias: 1,
         esperados: [
-          { patron: 'GD20', origen: 'SAP · Transacción GD20' },
-          { patron: 'QUERY', origen: 'SAP · Transacción ZBCS' },
-          { patron: 'CARTERA', origen: 'Reporte diario de cartera de clientes' },
+          { patron: 'GD20', origen: 'SAP · Transacción GD20', claveRuta: 'PATH_IN_GD20' },
+          { patron: 'QUERY', origen: 'SAP · Transacción ZVCSD381', claveRuta: 'PATH_IN_QUERY' },
+          { patron: 'CARTERA', origen: 'Reporte diario de cartera de clientes', claveRuta: 'PATH_IN_CARTERA' },
         ] },
-      { clave: 'PATH_REPORTES_SALIDA', titulo: 'Carpeta de Reportes Generados', ayuda: 'Destino final donde se depositan los Excel procesados.', vigenciaDias: 1,
+      { clave: 'PATH_REPORTES_SALIDA', titulo: 'Reportes Mensuales Generados', ayuda: 'Entrega final del mes en curso e histórico.', vigenciaDias: 1,
         esperados: [
-          { patron: 'VENTAS_BI', origen: 'Generado automáticamente por el bot' },
-          { patron: 'DESPACHO_BI', origen: 'Generado automáticamente por el bot' },
-          { patron: 'DESPACHO_MES', origen: 'Generado automáticamente por el bot' },
+          { patron: 'VENTAS', origen: 'Hojas VENTAS BI y DESPACHOS BI del mes', claveRuta: 'PATH_OUT_VENTAS', exactStem: true },
+          { patron: 'DESPACHO_MES', origen: 'Resumen mensual + proyección', claveRuta: 'PATH_OUT_DESPACHO_MES' },
         ] },
     ],
     env: [],
@@ -2274,7 +2287,7 @@ document.addEventListener('alpine:init', () => {
     gruposEnv: [
       { id: 'sap', titulo: 'SAP GUI & Scripting', prueba: 'sap' },
       { id: 'db', titulo: 'Base de Datos SQL Server', prueba: 'sql' },
-      { id: 'rutas', titulo: 'Rutas Segmentadas (Fijos / Dinámicos / Reportes)' },
+      { id: 'rutas', titulo: 'Rutas Separadas por Archivo (.env)' },
       { id: 'notificaciones', titulo: 'Notificaciones de Error (Webhook Correo)', prueba: 'mail' },
       { id: 'custom', titulo: 'Otras Variables' },
       { id: 'obsoletas', titulo: 'Variables obsoletas sin uso (SMTP antiguo / OCR / Legadas)' },
@@ -2342,6 +2355,7 @@ document.addEventListener('alpine:init', () => {
         PATH_INSUMOS_FIJOS: r.archivos_fijos || [],
         PATH_INSUMOS_DINAMICOS: r.archivos_dinamicos || [],
         PATH_REPORTES_SALIDA: r.archivos_reportes || [],
+        POR_CLAVE: r.archivos_por_clave || {},
       };
       this.env = (r.env_vars || []).map(v => ({
         ...v,
@@ -4413,11 +4427,48 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
+    claveGrupoActiva(g) {
+      if (this.rutas[g.clave]) return g.clave;
+      const hit = (g.esperados || []).find(e => e.claveRuta && this.rutas[e.claveRuta]);
+      return hit ? hit.claveRuta : g.clave;
+    },
+
+    rutaGrupo(g) {
+      const rutasSep = (g.esperados || []).map(e => e.claveRuta && this.rutas[e.claveRuta]).filter(Boolean);
+      if (rutasSep.length) {
+        const unicas = [...new Set(rutasSep)];
+        return unicas.length === 1 ? unicas[0] : `${unicas.length} rutas separadas configuradas en .env`;
+      }
+      return this.rutas[g.clave] || 'Ruta no configurada';
+    },
+
+    rutaSapDestino(t) {
+      const id = (t && t.id || '').toLowerCase();
+      if (id === 'gd20') return this.rutas.PATH_IN_GD20 || (this.rutas.PATH_INSUMOS_DINAMICOS ? this.rutas.PATH_INSUMOS_DINAMICOS.replace(/[\\/]+$/, '') + '\\' + t.destino : 'Sin PATH_IN_GD20 en .env → ' + t.destino);
+      if (id === 'zbcs' || id === 'query') return this.rutas.PATH_IN_QUERY || (this.rutas.PATH_INSUMOS_DINAMICOS ? this.rutas.PATH_INSUMOS_DINAMICOS.replace(/[\\/]+$/, '') + '\\' + t.destino : 'Sin PATH_IN_QUERY en .env → ' + t.destino);
+      const gd = this.rutas.PATH_IN_GD20 || this.rutas.PATH_INSUMOS_DINAMICOS;
+      const qr = this.rutas.PATH_IN_QUERY || this.rutas.PATH_INSUMOS_DINAMICOS;
+      if (gd || qr) return `${gd || t.destino} | ${qr || ''}`;
+      return 'Sin rutas SAP en .env → ' + t.destino;
+    },
+
     esperadosDe(g) {
       const lista = this.archivos[g.clave] || [];
+      const porClave = this.archivos.POR_CLAVE || {};
       const usados = new Set();
+      const coincide = (a, e) => {
+        const n = (a.nombre || '').toUpperCase();
+        if (e.exactStem) {
+          const stem = n.replace(/\.XLS[XM]?$|\.XLSB$/i, '');
+          return stem === e.patron || stem.startsWith(e.patron + '_20');
+        }
+        return n.startsWith(e.patron);
+      };
       const filas = g.esperados.map(e => {
-        const cand = lista.filter(a => a.nombre.toUpperCase().startsWith(e.patron)).sort((a, b) => (b.modificado || '').localeCompare(a.modificado || ''));
+        const origenLista = (e.claveRuta && Array.isArray(porClave[e.claveRuta]) && porClave[e.claveRuta].length)
+          ? porClave[e.claveRuta]
+          : lista;
+        const cand = origenLista.filter(a => coincide(a, e)).sort((a, b) => (b.modificado || '').localeCompare(a.modificado || ''));
         if (cand[0]) usados.add(cand[0].nombre);
         return { ...e, archivo: cand[0] || null };
       });
@@ -4473,14 +4524,24 @@ document.addEventListener('alpine:init', () => {
 
     reportesAgrupados() {
       const tipos = [
-        { tipo: 'VENTAS_BI', titulo: 'VENTAS BI' },
-        { tipo: 'DESPACHO_BI', titulo: 'DESPACHO BI' },
-        { tipo: 'DESPACHO_MES', titulo: 'DESPACHO MES' },
-        { tipo: 'HISTORIAL', titulo: 'HISTORIAL VENTAS' },
+        { tipo: 'VENTAS', titulo: 'VENTAS (Mes en curso)', exactStem: true, claveRuta: 'PATH_OUT_VENTAS' },
+        { tipo: 'DESPACHO_MES', titulo: 'DESPACHO MES', exactStem: false, claveRuta: 'PATH_OUT_DESPACHO_MES' },
+        { tipo: 'HISTORIAL VENTAS', titulo: 'HISTORIAL VENTAS (Histórico)', exactStem: false, claveRuta: 'PATH_HISTORIAL_VENTAS' },
       ];
       const lista = this.archivos.PATH_REPORTES_SALIDA || [];
+      const porClave = this.archivos.POR_CLAVE || {};
       return tipos.map(t => {
-        const fs = lista.filter(a => a.nombre.toUpperCase().startsWith(t.tipo)).sort((a, b) => (b.modificado || '').localeCompare(a.modificado || ''));
+        const origen = (t.claveRuta && Array.isArray(porClave[t.claveRuta]) && porClave[t.claveRuta].length)
+          ? porClave[t.claveRuta]
+          : lista;
+        const fs = origen.filter(a => {
+          const u = (a.nombre || '').toUpperCase();
+          if (t.exactStem) {
+            const stem = u.replace(/\.XLS[XM]?$|\.XLSB$/i, '');
+            return stem === t.tipo || stem.startsWith(t.tipo + '_20');
+          }
+          return u.startsWith(t.tipo);
+        }).sort((a, b) => (b.modificado || '').localeCompare(a.modificado || ''));
         return { ...t, ultimo: fs[0] || null, anteriores: Math.max(fs.length - 1, 0) };
       });
     },

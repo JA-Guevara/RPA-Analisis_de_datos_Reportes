@@ -421,31 +421,56 @@ class ExcelSourceSpec:
     sheet_aliases: tuple[str, ...] = field(default_factory=tuple)
 
 
+def resolve_excel_input(
+    configured_path: Path,
+    patterns: tuple[str, ...],
+    env_label: str,
+    subdir: str | None = None,
+) -> Path:
+    target = Path(configured_path)
+    if target.suffix.lower() in EXCEL_EXTENSIONS:
+        if target.is_file():
+            return target
+        if target.parent.exists():
+            matches = find_matching_excel_files(target.parent, target.name, recursive=False)
+            if matches:
+                return matches[0]
+        pat_hint = ", ".join(_expand_excel_patterns(target.name))
+        raise FileNotFoundError(f"No se encontró el archivo ({pat_hint}) para {env_label} en {target}")
+
+    candidates_dirs: list[Path] = []
+    if subdir:
+        sub_dir = target / subdir
+        if sub_dir.exists() and target.name.lower() != subdir.lower():
+            candidates_dirs.append(sub_dir)
+    candidates_dirs.append(target)
+
+    for pat in patterns:
+        for search_dir in candidates_dirs:
+            matches = find_matching_excel_files(search_dir, pat, recursive=False)
+            if matches:
+                return matches[0]
+
+    for pat in patterns:
+        matches = find_matching_excel_files(target, pat, recursive=True)
+        if matches:
+            return matches[0]
+
+    pat_hint = ", ".join(patterns)
+    raise FileNotFoundError(f"No se encontró archivo ({pat_hint}) para {env_label} en {target}")
+
+
 class FastExcelReader:
     def __init__(self, spec: ExcelSourceSpec, base_path: Path):
         self.spec = spec
         self.base_path = Path(base_path)
 
     def resolve_path(self) -> Path:
-        candidates_dirs: list[Path] = []
-        if self.spec.subdir:
-            sub_dir = self.base_path / self.spec.subdir
-            if sub_dir.exists() and self.base_path.name.lower() != self.spec.subdir.lower():
-                candidates_dirs.append(sub_dir)
-        candidates_dirs.append(self.base_path)
-
-        for search_dir in candidates_dirs:
-            matches = find_matching_excel_files(search_dir, self.spec.file_pattern, recursive=False)
-            if matches:
-                return matches[0]
-
-        matches = find_matching_excel_files(self.base_path, self.spec.file_pattern, recursive=True)
-        if matches:
-            return matches[0]
-
-        pat_hint = ", ".join(_expand_excel_patterns(self.spec.file_pattern))
-        raise FileNotFoundError(
-            f"No se encontró archivo ({pat_hint}) en {self.base_path}"
+        return resolve_excel_input(
+            self.base_path,
+            (self.spec.file_pattern,),
+            env_label=self.spec.name.upper(),
+            subdir=self.spec.subdir,
         )
 
     def get_sheet_names(self, path: Path) -> list[str]:

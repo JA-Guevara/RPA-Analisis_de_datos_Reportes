@@ -191,9 +191,38 @@ DESPACHO_BI_MAPPING = {
 }
 
 
+def _normalize_col_header(text: str) -> str:
+    import unicodedata
+
+    raw = str(text or "").replace("Nº", "NO").replace("N°", "NO")
+    nfkd = unicodedata.normalize("NFKD", raw)
+    ascii_text = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return " ".join(ascii_text.upper().split())
+
+
 def map_export_columns(df: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
     # Renombra y reordena columnas para exportacion sin tocar nombres internos de BD
     renamed = df.rename(columns=mapping)
     ordered_cols = [target for target in mapping.values() if target in renamed.columns]
     remaining = [c for c in renamed.columns if c not in ordered_cols]
     return renamed[ordered_cols + remaining]
+
+
+def map_import_columns(df: pd.DataFrame, mapping: dict[str, str], allowed_fields: set[str] | tuple[str, ...] | None = None) -> pd.DataFrame:
+    # Invierte el mapeo de negocio -> nombres internos de BD tolerando acentos y simbolos
+    inverse_exact: dict[str, str] = {v: k for k, v in mapping.items()}
+    inverse_norm: dict[str, str] = {_normalize_col_header(v): k for k, v in mapping.items()}
+
+    rename_dict: dict[str, str] = {}
+    used_targets: set[str] = set()
+    for col in df.columns:
+        col_str = str(col).strip()
+        target = inverse_exact.get(col_str) or inverse_norm.get(_normalize_col_header(col_str))
+        if target and target not in used_targets:
+            if allowed_fields is None or target in allowed_fields:
+                rename_dict[col] = target
+                used_targets.add(target)
+
+    out = df.rename(columns=rename_dict)
+    keep = list(dict.fromkeys(rename_dict.values()))
+    return out[keep].copy() if keep else pd.DataFrame()

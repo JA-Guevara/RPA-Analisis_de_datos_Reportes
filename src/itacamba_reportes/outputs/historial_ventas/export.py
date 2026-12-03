@@ -1,54 +1,310 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from pathlib import Path
-import shutil
+from typing import Any
+import pandas as pd
+from sqlalchemy import BigInteger, DateTime, Integer, Numeric, String, text
 
+from itacamba_reportes.core.audit.period_control import (
+    _fetch_dispatch_metrics,
+    _fetch_sales_metrics,
+    _upsert_period_control_row,
+    consolidate_month_to_history,
+    infer_dominant_period,
+)
+from itacamba_reportes.core.db.bulk import bulk_insert_df
+from itacamba_reportes.core.db.connection import get_engine
+from itacamba_reportes.core.db.schema import sync_table_views
+from itacamba_reportes.core.io.column_mappings import (
+    DESPACHO_BI_MAPPING,
+    VENTAS_BI_MAPPING,
+    map_import_columns,
+)
 from itacamba_reportes.core.io.exporter import ExcelReportExporter
+from itacamba_reportes.core.io.reader import list_excel_sheets, read_excel_sheet, resolve_excel_input
 from itacamba_reportes.core.settings import EnvConfig
-from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
 from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
+from itacamba_reportes.outputs.despacho_bi.models import DispatchBiHistModel
+from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
+from itacamba_reportes.outputs.ventas_bi.models import SalesBiHistModel
 
 logger = logging.getLogger(__name__)
+
+
+def export_ventas_mensual(
+    df_ventas: pd.DataFrame | None = None,
+    df_despachos: pd.DataFrame | None = None,
+    anio: int | None = None,
+    mes: int | None = None,
+    target_dir: Path | None = None,
+    file_name: str | None = None,
+) -> Path:
+    logger.info("Exportando VENTAS mensual (hojas VENTAS BI y DESPACHOS BI del mes en curso)...")
+    if df_ventas is None:
+        df_ventas = get_ventas_bi_dataframe(anio=anio, mes=mes, from_history=False)
+    else:
+        logger.info("Reutilizando DataFrame de VENTAS BI mensual en memoria")
+
+    if df_despachos is None:
+        df_despachos = get_despacho_bi_dataframe(anio=anio, mes=mes, from_history=False)
+    else:
+        logger.info("Reutilizando DataFrame de DESPACHOS BI mensual en memoria")
+
+    if target_dir is not None:
+        out_dir = Path(target_dir)
+        out_name = file_name or "VENTAS.xlsx"
+    else:
+        cfg_dir, cfg_name = EnvConfig.require_out_ventas_target()
+        out_dir = cfg_dir
+        out_name = file_name or cfg_name
+
+    exporter = ExcelReportExporter(out_dir)
+    return exporter.export_multi_sheet(
+        sheets={
+            "VENTAS BI": df_ventas,
+            "DESPACHOS BI": df_despachos,
+        },
+        file_name=out_name,
+        timestamped=False,
+    )
 
 
 def export_historial_ventas(
     df_ventas: pd.DataFrame | None = None,
     df_despachos: pd.DataFrame | None = None,
     target_dir: Path | None = None,
-    file_name: str = "HISTORIAL VENTAS.xlsx",
+    file_name: str | None = None,
+    from_history: bool = True,
 ) -> Path:
     logger.info("Exportando HISTORIAL VENTAS consolidado (hojas VENTAS y DESPACHOS) para Power BI...")
     if df_ventas is None:
-        df_ventas = get_ventas_bi_dataframe()
+        df_ventas = get_ventas_bi_dataframe(from_history=from_history)
     else:
-        logger.info("Reutilizando DataFrame de VENTAS BI en memoria (0 consultas duplicadas a BD)")
+        logger.info("Reutilizando DataFrame de VENTAS en memoria (0 consultas duplicadas a BD)")
 
     if df_despachos is None:
-        df_despachos = get_despacho_bi_dataframe()
+        df_despachos = get_despacho_bi_dataframe(from_history=from_history)
     else:
-        logger.info("Reutilizando DataFrame de DESPACHO BI en memoria (0 consultas duplicadas a BD)")
+        logger.info("Reutilizando DataFrame de DESPACHOS en memoria (0 consultas duplicadas a BD)")
 
-    out_dir = target_dir or EnvConfig.require_reports_output_path()
+    if target_dir is not None:
+        out_dir = Path(target_dir)
+        out_name = file_name or "HISTORIAL VENTAS.xlsx"
+    else:
+        cfg_dir, cfg_name = EnvConfig.require_historial_ventas_target()
+        out_dir = cfg_dir
+        out_name = file_name or cfg_name
+
     exporter = ExcelReportExporter(out_dir)
-    target = exporter.export_multi_sheet(
+    return exporter.export_multi_sheet(
         sheets={
             "VENTAS": df_ventas,
             "DESPACHOS": df_despachos,
         },
-        file_name=file_name,
+        file_name=out_name,
         timestamped=False,
     )
 
-    # Sincronizar copia en la ruta configurada de archivos fijos (PATH_INSUMOS_FIJOS)
-    fijos_dir = EnvConfig.FIXED_INPUTS_PATH
-    if fijos_dir is not None and fijos_dir.exists():
-        fijos_target = fijos_dir / file_name
-        try:
-            if fijos_target.resolve() != target.resolve():
-                shutil.copy2(target, fijos_target)
-                logger.info("Copia sincronizada de HISTORIAL VENTAS en fijos: %s", fijos_target)
-        except Exception as exc:
-            logger.warning("No se pudo sincronizar copia en fijos (%s): %s", fijos_target, exc)
 
-    return target
+def _coerce_dataframe_to_model(df: pd.DataFrame, model_cls: Any) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df.copy()
+    for col in model_cls.__table__.columns:
+        if col.name in ("id", "created_at", "updated_at") or col.name not in out.columns:
+            continue
+        series = out[col.name]
+        if isinstance(col.type, (Integer, BigInteger)):
+            cleaned = series.astype(str).str.strip().replace({"": None, "nan": None, "None": None, "<NA>": None, "#": None, "-": None})
+            num = pd.to_numeric(cleaned, errors="coerce")
+            out[col.name] = num.round(0).astype("Int64")
+        elif isinstance(col.type, Numeric):
+            cleaned = series.astype(str).str.strip().replace({"": None, "nan": None, "None": None, "<NA>": None, "#": None, "-": None})
+            out[col.name] = pd.to_numeric(cleaned, errors="coerce")
+        elif isinstance(col.type, DateTime):
+            out[col.name] = pd.to_datetime(series, errors="coerce")
+        elif isinstance(col.type, String):
+            max_len = getattr(col.type, "length", None)
+            s = series.where(series.notna(), None)
+            s = s.apply(lambda v: None if v is None or str(v).strip() in ("", "nan", "None", "<NA>") else str(v).strip())
+            if max_len:
+                s = s.apply(lambda v: v[:max_len] if isinstance(v, str) and len(v) > max_len else v)
+            out[col.name] = s
+    valid_cols = [c.name for c in model_cls.__table__.columns if c.name in out.columns and c.name not in ("id", "created_at", "updated_at")]
+    return out[valid_cols]
+
+
+def _resolve_historial_input_path(file_path: Path | None) -> Path:
+    if file_path is not None:
+        return resolve_excel_input(
+            Path(file_path),
+            ("HISTORIAL VENTAS.xlsx", "*HISTORIAL*VENTAS*.xlsx"),
+            env_label="HISTORIAL VENTAS",
+        )
+    hist_dir, hist_name = EnvConfig.require_historial_ventas_target()
+    return resolve_excel_input(
+        hist_dir / hist_name,
+        (hist_name, "HISTORIAL VENTAS.xlsx", "*HISTORIAL*VENTAS*.xlsx"),
+        env_label="PATH_HISTORIAL_VENTAS",
+    )
+
+
+def _find_sheet_name(available: list[str], candidates: tuple[str, ...]) -> str | None:
+    low_map = {s.strip().upper(): s for s in available}
+    for cand in candidates:
+        if cand.upper() in low_map:
+            return low_map[cand.upper()]
+    return None
+
+
+def _upsert_imported_partitions(
+    conn: Any,
+    eng: Any,
+    model_cls: Any,
+    df_coerced: pd.DataFrame,
+    date_fallback_col: str,
+    only_before_period: tuple[int, int] | None,
+) -> set[tuple[int, int]]:
+    if df_coerced.empty:
+        return set()
+
+    df_work = df_coerced.copy()
+    if date_fallback_col in df_work.columns:
+        dt_series = pd.to_datetime(df_work[date_fallback_col], errors="coerce")
+        if "anio" not in df_work.columns:
+            df_work["anio"] = pd.Series(pd.NA, index=df_work.index, dtype="Int64")
+        if "mes" not in df_work.columns:
+            df_work["mes"] = pd.Series(pd.NA, index=df_work.index, dtype="Int64")
+        df_work["anio"] = df_work["anio"].fillna(dt_series.dt.year.astype("Int64"))
+        df_work["mes"] = df_work["mes"].fillna(dt_series.dt.month.astype("Int64"))
+
+    df_work = df_work.dropna(subset=["anio", "mes"])
+    if df_work.empty:
+        return set()
+
+    df_work["anio"] = df_work["anio"].astype(int)
+    df_work["mes"] = df_work["mes"].astype(int)
+
+    if only_before_period is not None:
+        bound = int(only_before_period[0]) * 100 + int(only_before_period[1])
+        mask = (df_work["anio"] * 100 + df_work["mes"]) < bound
+        df_work = df_work.loc[mask]
+        if df_work.empty:
+            return set()
+
+    table_name = model_cls.__tablename__
+    imported_periods: set[tuple[int, int]] = set()
+    for (anio_val, mes_val), grp in df_work.groupby(["anio", "mes"], sort=True):
+        y, m = int(anio_val), int(mes_val)
+        conn.execute(text(f"DELETE FROM [{table_name}] WHERE anio = :y AND mes = :m"), {"y": y, "m": m})
+        bulk_insert_df(model_cls, grp, truncate_first=False, engine=eng, conn=conn)
+        imported_periods.add((y, m))
+
+    return imported_periods
+
+
+def load_historial_ventas_excel(
+    file_path: Path | None = None,
+    *,
+    only_before_period: tuple[int, int] | None = None,
+    replace_all: bool = False,
+) -> dict[str, Any]:
+    target = _resolve_historial_input_path(file_path)
+    sheets = list_excel_sheets(target)
+    sales_sheet = _find_sheet_name(sheets, ("VENTAS", "VENTAS BI"))
+    disp_sheet = _find_sheet_name(sheets, ("DESPACHOS", "DESPACHOS BI", "DESPACHO BI"))
+
+    if not sales_sheet and not disp_sheet:
+        raise ValueError(
+            f"El archivo '{target.name}' no contiene hojas 'VENTAS' ni 'DESPACHOS'. Hojas detectadas: {sheets}"
+        )
+
+    sales_fields = {c.name for c in SalesBiHistModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
+    disp_fields = {c.name for c in DispatchBiHistModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
+
+    df_sales_ready = pd.DataFrame()
+    if sales_sheet:
+        raw_v = read_excel_sheet(target, sheet=sales_sheet, header_row=0).dropna(how="all")
+        mapped_v = map_import_columns(raw_v, VENTAS_BI_MAPPING, allowed_fields=sales_fields)
+        df_sales_ready = _coerce_dataframe_to_model(mapped_v, SalesBiHistModel)
+
+    df_disp_ready = pd.DataFrame()
+    if disp_sheet:
+        raw_d = read_excel_sheet(target, sheet=disp_sheet, header_row=0).dropna(how="all")
+        ext_disp_map = {**DESPACHO_BI_MAPPING, "nombre_cliente": "NOMBRE CLIENTE"}
+        mapped_d = map_import_columns(raw_d, ext_disp_map, allowed_fields=disp_fields)
+        df_disp_ready = _coerce_dataframe_to_model(mapped_d, DispatchBiHistModel)
+
+    eng = get_engine()
+    all_periods: set[tuple[int, int]] = set()
+    now = datetime.now().replace(microsecond=0)
+
+    with eng.begin() as conn:
+        if replace_all:
+            conn.execute(text("DELETE FROM [hist_ventas_bi]"))
+            conn.execute(text("DELETE FROM [hist_despacho_bi]"))
+
+        v_periods = _upsert_imported_partitions(
+            conn, eng, SalesBiHistModel, df_sales_ready, "fe_contabilizacion", only_before_period
+        )
+        d_periods = _upsert_imported_partitions(
+            conn, eng, DispatchBiHistModel, df_disp_ready, "fecha_salida", only_before_period
+        )
+        all_periods = v_periods | d_periods
+
+        for y, m in sorted(all_periods):
+            v_m = _fetch_sales_metrics(conn, "hist_ventas_bi", y, m)
+            d_m = _fetch_dispatch_metrics(conn, "hist_despacho_bi", y, m)
+            _upsert_period_control_row(
+                conn,
+                y,
+                m,
+                status="CLOSED",
+                ventas_metrics=v_m,
+                despacho_metrics=d_m,
+                closed_at=now,
+                notes=f"Carga desde {target.name}",
+            )
+
+    sync_table_views()
+    logger.info(
+        "Histórico importado desde '%s': %d filas VENTAS, %d filas DESPACHOS en %d período(s)",
+        target.name,
+        len(df_sales_ready),
+        len(df_disp_ready),
+        len(all_periods),
+    )
+    return {
+        "file": str(target),
+        "ventas_rows": len(df_sales_ready),
+        "despacho_rows": len(df_disp_ready),
+        "periods": sorted(f"{y:04d}-{m:02d}" for y, m in all_periods),
+    }
+
+
+def close_month_and_export_historial(
+    anio: int | None = None,
+    mes: int | None = None,
+    *,
+    export_excel: bool = True,
+) -> dict[str, Any]:
+    eng = get_engine()
+    if anio is None or mes is None:
+        inferred = infer_dominant_period("int_ventas_bi", eng=eng, where_sql="is_current = 1") or infer_dominant_period("int_despacho_bi", eng=eng)
+        if inferred is None:
+            raise ValueError("No hay datos mensuales cargados en int_ventas_bi ni int_despacho_bi para cerrar/consolidar.")
+        anio, mes = inferred
+
+    summary = consolidate_month_to_history(
+        int(anio),
+        int(mes),
+        close_period=True,
+        notes=f"Cierre consolidado manual/programado {int(anio):04d}-{int(mes):02d}",
+        eng=eng,
+    )
+    if export_excel:
+        out_path = export_historial_ventas(from_history=True)
+        summary["historial_path"] = str(out_path)
+    return summary

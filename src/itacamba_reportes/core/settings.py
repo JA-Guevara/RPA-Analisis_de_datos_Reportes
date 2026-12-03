@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -20,7 +19,21 @@ PROJECT_ROOT: Path = _PROJECT_ROOT
 STATE_PATH: Path = PROJECT_ROOT / "storage" / "state" / "pipeline_state.json"
 LOG_PATH: Path = PROJECT_ROOT / "storage" / "logs"
 
+EXCEL_FILE_SUFFIXES: frozenset[str] = frozenset({".xlsx", ".xlsm", ".xlsb", ".xls"})
+
+SEPARATED_ROUTE_KEYS: tuple[str, ...] = (
+    "PATH_IN_REFERENCIAS",
+    "PATH_IN_PROYECCION",
+    "PATH_IN_CARTERA",
+    "PATH_IN_GD20",
+    "PATH_IN_QUERY",
+    "PATH_HISTORIAL_VENTAS",
+    "PATH_OUT_VENTAS",
+    "PATH_OUT_DESPACHO_MES",
+)
+
 _SYNCED_ENV_KEYS: tuple[str, ...] = (
+    *SEPARATED_ROUTE_KEYS,
     "PATH_INSUMOS_FIJOS",
     "PATH_INSUMOS_DINAMICOS",
     "PATH_REPORTES_SALIDA",
@@ -57,6 +70,10 @@ _SYNCED_ENV_KEYS: tuple[str, ...] = (
 )
 
 
+def is_excel_filepath(path: Path) -> bool:
+    return path.suffix.lower() in EXCEL_FILE_SUFFIXES
+
+
 def _get_env(name: str, default: Any = None, cast: Callable[[str], T] | None = None) -> Any:
     value = os.getenv(name, default)
     if value is None or value == "":
@@ -82,7 +99,17 @@ def _resolve_env_path(key: str) -> Path | None:
 class EnvConfig:
     PROJECT_ROOT: Path = _PROJECT_ROOT
 
-    # Las 3 rutas operativas deben definirse explicitamente en .env (cero rutas fijas ni respaldos locales).
+    # Rutas separadas por archivo/flujo (prioritarias en .env; aceptan carpeta o archivo exacto)
+    IN_REFERENCIAS_PATH: Path | None = _resolve_env_path("PATH_IN_REFERENCIAS")
+    IN_PROYECCION_PATH: Path | None = _resolve_env_path("PATH_IN_PROYECCION")
+    IN_CARTERA_PATH: Path | None = _resolve_env_path("PATH_IN_CARTERA")
+    IN_GD20_PATH: Path | None = _resolve_env_path("PATH_IN_GD20")
+    IN_QUERY_PATH: Path | None = _resolve_env_path("PATH_IN_QUERY")
+    HISTORIAL_VENTAS_PATH: Path | None = _resolve_env_path("PATH_HISTORIAL_VENTAS")
+    OUT_VENTAS_PATH: Path | None = _resolve_env_path("PATH_OUT_VENTAS")
+    OUT_DESPACHO_MES_PATH: Path | None = _resolve_env_path("PATH_OUT_DESPACHO_MES")
+
+    # Respaldo opcional si un entorno aun usa las 3 carpetas generales en .env
     DATA_PATH: Path | None = None
     FIXED_INPUTS_PATH: Path | None = _resolve_env_path("PATH_INSUMOS_FIJOS")
     DYNAMIC_INPUTS_PATH: Path | None = _resolve_env_path("PATH_INSUMOS_DINAMICOS")
@@ -108,7 +135,7 @@ class EnvConfig:
     SAP_MANDANTE: str | None = _get_env("SAP_MANDANTE")
     SAP_IDIOMA: str | None = _get_env("SAP_IDIOMA")
 
-    # Notificaciones por Webhook Power Automate (compatible con Bot Itacamba v3.0)
+    # Notificaciones por Webhook Power Automate
     MAIL_WEBHOOK_URL: str | None = _get_env("MAIL_WEBHOOK_URL")
     MAIL_WEBHOOK_KEY: str | None = _get_env("MAIL_WEBHOOK_KEY")
     MAIL_WEBHOOK_TIMEOUT: int = _get_env("MAIL_WEBHOOK_TIMEOUT", default=30, cast=int)
@@ -117,6 +144,91 @@ class EnvConfig:
     MAIL_GENERAL: str | None = _get_env("MAIL_GENERAL")
     MAIL_COPIA_GENERAL: str | None = _get_env("MAIL_COPIA_GENERAL")
     MAIL_ALERT_ON_ERROR: bool = _get_bool("MAIL_ALERT_ON_ERROR", default="yes")
+
+    @classmethod
+    def _require_path_with_fallback(
+        cls,
+        primary: Path | None,
+        fallback: Path | None,
+        primary_key: str,
+        fallback_key: str,
+    ) -> Path:
+        if primary is not None:
+            return primary
+        if fallback is not None:
+            return fallback
+        raise ValueError(
+            f"La variable {primary_key} (o respaldo {fallback_key}) no está definida en el archivo .env."
+        )
+
+    @classmethod
+    def _split_target_dir_and_name(
+        cls,
+        configured_path: Path,
+        default_filename: str,
+    ) -> tuple[Path, str]:
+        if is_excel_filepath(configured_path):
+            return configured_path.parent, configured_path.name
+        return configured_path, default_filename
+
+    @classmethod
+    def require_referencias_path(cls) -> Path:
+        return cls._require_path_with_fallback(
+            cls.IN_REFERENCIAS_PATH, cls.FIXED_INPUTS_PATH, "PATH_IN_REFERENCIAS", "PATH_INSUMOS_FIJOS"
+        )
+
+    @classmethod
+    def require_proyeccion_path(cls) -> Path:
+        return cls._require_path_with_fallback(
+            cls.IN_PROYECCION_PATH, cls.FIXED_INPUTS_PATH, "PATH_IN_PROYECCION", "PATH_INSUMOS_FIJOS"
+        )
+
+    @classmethod
+    def require_cartera_path(cls) -> Path:
+        return cls._require_path_with_fallback(
+            cls.IN_CARTERA_PATH, cls.DYNAMIC_INPUTS_PATH, "PATH_IN_CARTERA", "PATH_INSUMOS_DINAMICOS"
+        )
+
+    @classmethod
+    def require_gd20_path(cls) -> Path:
+        return cls._require_path_with_fallback(
+            cls.IN_GD20_PATH, cls.DYNAMIC_INPUTS_PATH, "PATH_IN_GD20", "PATH_INSUMOS_DINAMICOS"
+        )
+
+    @classmethod
+    def require_query_path(cls) -> Path:
+        return cls._require_path_with_fallback(
+            cls.IN_QUERY_PATH, cls.DYNAMIC_INPUTS_PATH, "PATH_IN_QUERY", "PATH_INSUMOS_DINAMICOS"
+        )
+
+    @classmethod
+    def resolve_sap_gd20_target(cls) -> tuple[Path, str]:
+        return cls._split_target_dir_and_name(cls.require_gd20_path(), "GD20.xlsx")
+
+    @classmethod
+    def resolve_sap_query_target(cls) -> tuple[Path, str]:
+        return cls._split_target_dir_and_name(cls.require_query_path(), "QUERY.xlsx")
+
+    @classmethod
+    def require_historial_ventas_target(cls) -> tuple[Path, str]:
+        cfg = cls._require_path_with_fallback(
+            cls.HISTORIAL_VENTAS_PATH, cls.FIXED_INPUTS_PATH, "PATH_HISTORIAL_VENTAS", "PATH_INSUMOS_FIJOS"
+        )
+        return cls._split_target_dir_and_name(cfg, "HISTORIAL VENTAS.xlsx")
+
+    @classmethod
+    def require_out_ventas_target(cls) -> tuple[Path, str]:
+        cfg = cls._require_path_with_fallback(
+            cls.OUT_VENTAS_PATH, cls.REPORTS_OUTPUT_PATH, "PATH_OUT_VENTAS", "PATH_REPORTES_SALIDA"
+        )
+        return cls._split_target_dir_and_name(cfg, "VENTAS.xlsx")
+
+    @classmethod
+    def require_out_despacho_mes_target(cls) -> tuple[Path, str]:
+        cfg = cls._require_path_with_fallback(
+            cls.OUT_DESPACHO_MES_PATH, cls.REPORTS_OUTPUT_PATH, "PATH_OUT_DESPACHO_MES", "PATH_REPORTES_SALIDA"
+        )
+        return cls._split_target_dir_and_name(cfg, "DESPACHO_MES.xlsx")
 
     @classmethod
     def require_fixed_inputs_path(cls) -> Path:
@@ -151,6 +263,14 @@ class EnvConfig:
         target_env = Path(env_file) if env_file else _DEFAULT_ENV_FILE
         if target_env.exists():
             load_dotenv(target_env, override=True)
+        cls.IN_REFERENCIAS_PATH = _resolve_env_path("PATH_IN_REFERENCIAS")
+        cls.IN_PROYECCION_PATH = _resolve_env_path("PATH_IN_PROYECCION")
+        cls.IN_CARTERA_PATH = _resolve_env_path("PATH_IN_CARTERA")
+        cls.IN_GD20_PATH = _resolve_env_path("PATH_IN_GD20")
+        cls.IN_QUERY_PATH = _resolve_env_path("PATH_IN_QUERY")
+        cls.HISTORIAL_VENTAS_PATH = _resolve_env_path("PATH_HISTORIAL_VENTAS")
+        cls.OUT_VENTAS_PATH = _resolve_env_path("PATH_OUT_VENTAS")
+        cls.OUT_DESPACHO_MES_PATH = _resolve_env_path("PATH_OUT_DESPACHO_MES")
         cls.DATA_PATH = None
         cls.FIXED_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_FIJOS")
         cls.DYNAMIC_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_DINAMICOS")

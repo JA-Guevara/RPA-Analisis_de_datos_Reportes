@@ -381,16 +381,19 @@ class TestEltPipeline(unittest.TestCase):
         import subprocess
 
         alembic_versions_dir = EnvConfig.PROJECT_ROOT / "alembic" / "versions"
-        py_files = [f for f in alembic_versions_dir.glob("*.py") if not f.name.startswith("__")]
-        # Debe existir exactamente 1 archivo de migracion baseline inicial
-        self.assertEqual(len(py_files), 1, f"Se esperaba exactamente 1 version de Alembic, encontradas: {py_files}")
+        py_files = sorted(f.name for f in alembic_versions_dir.glob("*.py") if not f.name.startswith("__"))
+        self.assertEqual(
+            py_files,
+            ["0001_baseline_esquema_inicial_elt.py", "0002_capas_mensual_historica.py"],
+            f"Versiones de Alembic inesperadas: {py_files}",
+        )
 
         cfg = Config(str(EnvConfig.PROJECT_ROOT / "alembic.ini"))
         cfg.set_main_option("script_location", str(EnvConfig.PROJECT_ROOT / "alembic"))
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
         self.assertEqual(len(heads), 1)
-        self.assertEqual(heads[0], "0001_baseline")
+        self.assertEqual(heads[0], "0002_capas_mensual_historica")
 
         # Verificar que la generacion offline de SQL para upgrade head funciona sin errores
         res = subprocess.run(
@@ -403,8 +406,11 @@ class TestEltPipeline(unittest.TestCase):
         self.assertIn("CREATE TABLE int_cartera", res.stdout)
         self.assertIn("CREATE TABLE int_ref_ruta", res.stdout)
         self.assertIn("CREATE TABLE int_ventas_bi", res.stdout)
+        self.assertIn("CREATE TABLE hist_ventas_bi", res.stdout)
+        self.assertIn("CREATE TABLE hist_despacho_bi", res.stdout)
+        self.assertIn("CREATE TABLE etl_period_control", res.stdout)
         self.assertIn("CREATE TABLE pipeline_executions", res.stdout)
-        self.assertIn("0001_baseline", res.stdout)
+        self.assertIn("0002_capas_mensual_historica", res.stdout)
 
     def test_column_mappings_export(self):
         from itacamba_reportes.core.io.column_mappings import (
@@ -456,9 +462,6 @@ class TestEltPipeline(unittest.TestCase):
         from itacamba_reportes.core.db.base import Base
         import itacamba_reportes.core.db.schema
 
-        spec = importlib.util.spec_from_file_location("baseline", "alembic/versions/0001_baseline_esquema_inicial_elt.py")
-        baseline = importlib.util.module_from_spec(spec)
-
         created_tables = {}
         class MockOp:
             @staticmethod
@@ -473,12 +476,18 @@ class TestEltPipeline(unittest.TestCase):
             @staticmethod
             def f(x): return x
 
-        spec.loader.exec_module(baseline)
-        baseline.op = MockOp()
-        baseline.upgrade()
+        for mod_name, mig_path in (
+            ("baseline", "alembic/versions/0001_baseline_esquema_inicial_elt.py"),
+            ("capas", "alembic/versions/0002_capas_mensual_historica.py"),
+        ):
+            spec = importlib.util.spec_from_file_location(mod_name, mig_path)
+            mig_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mig_mod)
+            mig_mod.op = MockOp()
+            mig_mod.upgrade()
 
-        self.assertEqual(len(created_tables), 18)
-        self.assertEqual(len(Base.metadata.tables), 18)
+        self.assertEqual(len(created_tables), 21)
+        self.assertEqual(len(Base.metadata.tables), 21)
         for tname, mtable in Base.metadata.tables.items():
             self.assertIn(tname, created_tables)
             m_cols = set(c.name for c in mtable.columns)
@@ -658,7 +667,6 @@ class TestEltPipeline(unittest.TestCase):
             mock_run_all.assert_called_once_with(force=False, force_cartera=False, is_fin_de_mes=False, corte_fecha=None)
 
     def test_ventas_bi_scd2_update_with_expire(self):
-        from datetime import datetime, timedelta
         from sqlalchemy import create_engine, text
         import itacamba_reportes.core.db.connection as conn_mod
         from itacamba_reportes.core.db.base import Base
@@ -670,47 +678,38 @@ class TestEltPipeline(unittest.TestCase):
         conn_mod.set_engine(mem_eng)
 
         try:
-            # 1. Poblar int_gd20 con 1 registro
+            # 1. Poblar int_gd20 con 1 registro del mes en curso
             with mem_eng.begin() as conn:
                 conn.execute(text("""
                     INSERT INTO int_gd20 (
-                        ejercicio, documento_comercial, numero_documento, material,
+                        ejercicio, periodo_contable, anio, mes,
+                        documento_comercial, numero_documento, material,
                         sociedad, organizacion_ventas, centro, cantidad
                     ) VALUES (
-                        2026, 'DOC1', 'NUM1', 'MAT1',
+                        2026, 12, 2026, 12,
+                        'DOC1', 'NUM1', 'MAT1',
                         'SOC1', 'ORG1', 'C1', 10.0
                     )
                 """))
 
-            # 2. Carga inicial SCD2
+            # 2. Carga inicial de capa mensual volátil
             inserted = upsert_ventas_bi_scd2()
             self.assertEqual(inserted, 1)
 
-            # 3. Simular que el registro se creo ayer para forzar expiracion
-            yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-            with mem_eng.begin() as conn:
-                conn.execute(text(f"UPDATE int_ventas_bi SET valid_from = '{yesterday}'"))
-
-            # 4. Modificar dato en int_gd20 (cambio de cantidad)
+            # 3. Modificar dato acumulado en int_gd20 (corrida siguiente del mismo mes)
             with mem_eng.begin() as conn:
                 conn.execute(text("UPDATE int_gd20 SET cantidad = 20.0 WHERE documento_comercial = 'DOC1'"))
 
-            # 5. Segunda corrida: debe expirar registro anterior y crear version 2
+            # 4. Segunda corrida: trunca int_ventas_bi y recarga limpio el mes actual sin duplicados
             updated = upsert_ventas_bi_scd2()
             self.assertEqual(updated, 1)
 
-            # 6. Validar estado en BD
             with mem_eng.connect() as conn:
-                rows = conn.execute(text("SELECT id, version, is_current, valid_to FROM int_ventas_bi ORDER BY version")).fetchall()
-                self.assertEqual(len(rows), 2)
-                # Registro anterior expirado
-                self.assertEqual(rows[0][1], 1)
-                self.assertEqual(rows[0][2], 0)
-                self.assertIsNotNone(rows[0][3])
-                # Registro nuevo activo
-                self.assertEqual(rows[1][1], 2)
-                self.assertEqual(rows[1][2], 1)
-                self.assertIsNone(rows[1][3])
+                rows = conn.execute(text("SELECT id, cantidad, is_current, anio, mes FROM int_ventas_bi")).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(float(rows[0][1]), 20.0)
+                self.assertEqual(rows[0][2], 1)
+                self.assertEqual((rows[0][3], rows[0][4]), (2026, 12))
         finally:
             conn_mod.set_engine(orig_engine)
 
@@ -776,20 +775,31 @@ class TestEltPipeline(unittest.TestCase):
     def test_export_all_reports_parallel_reuses_in_memory_dfs(self):
         from unittest.mock import patch
         from itacamba_reportes.cli import export_all_reports_parallel
+        from itacamba_reportes.core.audit.period_control import reset_pending_historial_export
 
         df_v = pd.DataFrame({"Nº documento": [1]})
         df_d = pd.DataFrame({"Documento venta": [2]})
 
-        with patch("itacamba_reportes.outputs.ventas_bi.export.export_ventas_bi", return_value=(Path("V.xlsx"), df_v)) as mock_v, \
-             patch("itacamba_reportes.outputs.despacho_bi.export.export_despacho_bi", return_value=(Path("D.xlsx"), df_d)) as mock_d, \
-             patch("itacamba_reportes.outputs.despacho_mes.export.export_despacho_mes", return_value=Path("M.xlsx")) as mock_m, \
-             patch("itacamba_reportes.outputs.historial_ventas.export.export_historial_ventas", return_value=Path("H.xlsx")) as mock_h:
+        reset_pending_historial_export()
+        with patch("itacamba_reportes.outputs.ventas_bi.export.get_ventas_bi_dataframe", return_value=df_v) as mock_v, \
+             patch("itacamba_reportes.outputs.despacho_bi.export.get_despacho_bi_dataframe", return_value=df_d) as mock_d, \
+             patch("itacamba_reportes.outputs.despacho_mes.export.export_despacho_mes", return_value=Path("DESPACHO_MES.xlsx")) as mock_m, \
+             patch("itacamba_reportes.cli.export_ventas_mensual", return_value=Path("VENTAS.xlsx")) as mock_vm, \
+             patch("itacamba_reportes.cli.export_historial_ventas", return_value=Path("HISTORIAL VENTAS.xlsx")) as mock_h, \
+             patch("itacamba_reportes.cli.close_month_and_export_historial") as mock_close:
             export_all_reports_parallel()
 
-            mock_v.assert_called_once_with(return_df=True)
-            mock_d.assert_called_once_with(return_df=True)
+            mock_v.assert_called_once_with(from_history=False)
+            mock_d.assert_called_once_with(from_history=False)
             mock_m.assert_called_once_with()
-            mock_h.assert_called_once_with(df_ventas=df_v, df_despachos=df_d)
+            mock_vm.assert_called_once_with(df_ventas=df_v, df_despachos=df_d)
+            mock_close.assert_not_called()
+            mock_h.assert_not_called()
+
+            # Con is_fin_de_mes=True consolida y actualiza HISTORIAL VENTAS.xlsx
+            export_all_reports_parallel(is_fin_de_mes=True)
+            mock_close.assert_called_once_with(export_excel=False)
+            mock_h.assert_called_once_with(from_history=True)
 
     def test_bridge_steps_include_proyeccion_despacho_bi_and_mes(self):
         from unittest.mock import patch
@@ -807,7 +817,7 @@ class TestEltPipeline(unittest.TestCase):
              patch("itacamba_reportes.outputs.despacho_mes.pipeline.run_pipeline") as mock_dmes:
             bridge._step_query(is_fin_de_mes=True, corte_fecha="2026-10-31", incluir_hasta=True)
             mock_q.assert_called_once_with(corte_fecha="2026-10-31", is_fin_de_mes=True, incluir_hasta=True)
-            mock_dbi.assert_called_once_with(do_export=False)
+            mock_dbi.assert_called_once_with(do_export=False, is_closure=True)
             mock_dmes.assert_called_once_with(
                 corte_fecha="2026-10-31",
                 is_fin_de_mes=True,
@@ -837,7 +847,7 @@ class TestEltPipeline(unittest.TestCase):
     def test_env_config_reload_updates_paths_and_settings(self):
         import os
         import tempfile
-        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.core.settings import EnvConfig, SEPARATED_ROUTE_KEYS
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -861,6 +871,7 @@ class TestEltPipeline(unittest.TestCase):
             env_clean = {
                 k: v for k, v in os.environ.items()
                 if k not in (
+                    *SEPARATED_ROUTE_KEYS,
                     "PATH_INSUMOS_FIJOS",
                     "PATH_INSUMOS_DINAMICOS",
                     "PATH_REPORTES_SALIDA",
@@ -1452,9 +1463,10 @@ class TestEltPipeline(unittest.TestCase):
                 ]),
                 encoding="utf-8",
             )
+            from itacamba_reportes.core.settings import EnvConfig, SEPARATED_ROUTE_KEYS
             env_clean = {
                 k: v for k, v in os.environ.items()
-                if k not in ("PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "PATH_LOGS_STORAGE")
+                if k not in (*SEPARATED_ROUTE_KEYS, "PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "PATH_LOGS_STORAGE")
             }
             try:
                 with patch.dict(os.environ, env_clean, clear=True), \
@@ -1467,7 +1479,6 @@ class TestEltPipeline(unittest.TestCase):
                 self.assertEqual(seg_err["status"], "error")
                 self.assertTrue(all(rt["origin"] == "no configurada" and rt["status"] == "error" for rt in res_alt["routes_summary"]))
             finally:
-                from itacamba_reportes.core.settings import EnvConfig
                 EnvConfig.sync_from_env_file()
 
     def test_win_dialogs_security_popup_and_excel_closer(self):
@@ -1615,13 +1626,13 @@ class TestEltPipeline(unittest.TestCase):
 
     def test_segmented_routes_env_reader_and_io_resolution(self):
         from itacamba_reportes.core.io.reader import FastExcelReader
-        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.core.settings import EnvConfig, SEPARATED_ROUTE_KEYS
         from itacamba_reportes.inputs.cartera.ingest import CARTERA_SPEC
         from itacamba_reportes.inputs.gd20.ingest import GD20_SPEC
         from itacamba_reportes.inputs.proyeccion.ingest import resolve_proyeccion_path
         from itacamba_reportes.inputs.query.ingest import QUERY_SPEC
         from itacamba_reportes.inputs.referencias.ingest import resolve_referencias_path
-        from itacamba_reportes.outputs.historial_ventas.export import export_historial_ventas
+        from itacamba_reportes.outputs.historial_ventas.export import export_historial_ventas, export_ventas_mensual
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1640,44 +1651,46 @@ class TestEltPipeline(unittest.TestCase):
             env_path = root / ".env"
             env_path.write_text(
                 "\n".join([
-                    f"PATH_INSUMOS_FIJOS={fijos_dir}",
-                    f"PATH_INSUMOS_DINAMICOS={din_dir}",
-                    f"PATH_REPORTES_SALIDA={rep_dir}",
+                    f"PATH_IN_REFERENCIAS={fijos_dir / 'REFERENCIAS.xlsx'}",
+                    f"PATH_IN_PROYECCION={fijos_dir / 'PROYECCION-SEMANAL.xlsx'}",
+                    f"PATH_IN_CARTERA={din_dir}",
+                    f"PATH_IN_GD20={din_dir / 'GD20.xlsx'}",
+                    f"PATH_IN_QUERY={din_dir / 'QUERY.xlsx'}",
+                    f"PATH_HISTORIAL_VENTAS={fijos_dir / 'HISTORIAL VENTAS.xlsx'}",
+                    f"PATH_OUT_VENTAS={rep_dir / 'VENTAS.xlsx'}",
+                    f"PATH_OUT_DESPACHO_MES={rep_dir / 'DESPACHO_MES.xlsx'}",
                 ]),
                 encoding="utf-8",
             )
             env_clean = {
                 k: v for k, v in os.environ.items()
-                if k not in ("PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "DATA_PATH", "EXPORT_PATH")
+                if k not in (*SEPARATED_ROUTE_KEYS, "PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "DATA_PATH", "EXPORT_PATH")
             }
             try:
                 with patch.dict(os.environ, env_clean, clear=True):
-                    EnvConfig.reload(env_path)
-                    self.assertEqual(EnvConfig.FIXED_INPUTS_PATH, fijos_dir)
-                    self.assertEqual(EnvConfig.DYNAMIC_INPUTS_PATH, din_dir)
-                    self.assertEqual(EnvConfig.REPORTS_OUTPUT_PATH, rep_dir)
-                    self.assertEqual(EnvConfig.EXPORT_PATH, rep_dir)
-
+                    EnvConfig.sync_from_env_file(env_path)
                     self.assertEqual(resolve_referencias_path(), fijos_dir / "REFERENCIAS.xlsx")
                     self.assertEqual(resolve_proyeccion_path(), fijos_dir / "PROYECCION-SEMANAL.xlsx")
-                    self.assertEqual(FastExcelReader(GD20_SPEC, EnvConfig.DYNAMIC_INPUTS_PATH).resolve_path(), din_dir / "GD20.xlsx")
-                    self.assertEqual(FastExcelReader(QUERY_SPEC, EnvConfig.DYNAMIC_INPUTS_PATH).resolve_path(), din_dir / "QUERY.xlsx")
-                    self.assertEqual(FastExcelReader(CARTERA_SPEC, EnvConfig.DYNAMIC_INPUTS_PATH).resolve_path(), din_dir / "CARTERA.xlsx")
+                    self.assertEqual(FastExcelReader(GD20_SPEC, EnvConfig.require_gd20_path()).resolve_path(), din_dir / "GD20.xlsx")
+                    self.assertEqual(FastExcelReader(QUERY_SPEC, EnvConfig.require_query_path()).resolve_path(), din_dir / "QUERY.xlsx")
+                    self.assertEqual(FastExcelReader(CARTERA_SPEC, EnvConfig.require_cartera_path()).resolve_path(), din_dir / "CARTERA.xlsx")
+                    self.assertEqual(EnvConfig.resolve_sap_gd20_target(), (din_dir, "GD20.xlsx"))
+                    self.assertEqual(EnvConfig.resolve_sap_query_target(), (din_dir, "QUERY.xlsx"))
 
-                    # Validar que exportar historial escribe en REPORTS_OUTPUT_PATH y sincroniza en FIXED_INPUTS_PATH
-                    import pandas as pd
                     df_dummy = pd.DataFrame([{"col": 1}])
+                    out_v = export_ventas_mensual(df_ventas=df_dummy, df_despachos=df_dummy)
+                    self.assertEqual(out_v, rep_dir / "VENTAS.xlsx")
+                    self.assertTrue(out_v.exists())
+
                     out_hist = export_historial_ventas(df_ventas=df_dummy, df_despachos=df_dummy)
-                    self.assertIsNotNone(out_hist)
-                    self.assertEqual(out_hist.parent, rep_dir)
+                    self.assertEqual(out_hist, fijos_dir / "HISTORIAL VENTAS.xlsx")
                     self.assertTrue(out_hist.exists())
-                    self.assertTrue((fijos_dir / "HISTORIAL VENTAS.xlsx").exists())
             finally:
-                EnvConfig.reload()
+                EnvConfig.sync_from_env_file()
 
     def test_bridge_segmented_routes_save_seed_and_validation(self):
         from itacamba_reportes.ui.bridge import BotBridge
-        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.core.settings import EnvConfig, SEPARATED_ROUTE_KEYS
 
         bridge = BotBridge()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1697,28 +1710,33 @@ class TestEltPipeline(unittest.TestCase):
 
             env_clean = {
                 k: v for k, v in os.environ.items()
-                if k not in ("PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "DATA_PATH", "EXPORT_PATH")
+                if k not in (*SEPARATED_ROUTE_KEYS, "PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA", "DATA_PATH", "EXPORT_PATH")
             }
             try:
                 with patch.dict(os.environ, env_clean, clear=True), \
                      patch("itacamba_reportes.ui.bridge.ENV_FILE_PATH", env_file), \
                      patch("itacamba_reportes.core.db.connection.set_engine"):
-                    # 1. _read_env_file expone las 3 rutas aunque aun no esten escritas en .env
+                    # 1. _read_env_file expone las 8 rutas separadas aunque aun no esten escritas en .env
                     items = bridge._read_env_file()
                     keys = [it["clave"] for it in items]
-                    for expected_key in ("PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA"):
+                    for expected_key in SEPARATED_ROUTE_KEYS:
                         self.assertIn(expected_key, keys)
 
-                    # 2. Guardar variables segmentadas desde UI y verificar resumen de rutas
+                    # 2. Guardar variables separadas desde UI y verificar resumen de rutas
                     vars_payload = [
                         {"clave": "SAP_LOGON_PATH", "valor": str(sap_exe), "categoria": "sap", "activa": True},
                         {"clave": "SAP_AMBIENT", "valor": "PRD", "categoria": "sap", "activa": True},
                         {"clave": "SAP_USER", "valor": "bot", "categoria": "sap", "activa": True},
                         {"clave": "SAP_PASSWORD", "valor": "secret", "categoria": "sap", "activa": True},
                         {"clave": "DATABASE_URL", "valor": "mssql+pyodbc://sa:x@localhost/db", "categoria": "db", "activa": True},
-                        {"clave": "PATH_INSUMOS_FIJOS", "valor": str(fijos_dir), "categoria": "rutas", "activa": True},
-                        {"clave": "PATH_INSUMOS_DINAMICOS", "valor": str(din_dir), "categoria": "rutas", "activa": True},
-                        {"clave": "PATH_REPORTES_SALIDA", "valor": str(rep_dir), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_IN_REFERENCIAS", "valor": str(fijos_dir / "REFERENCIAS.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_IN_PROYECCION", "valor": str(fijos_dir / "PROYECCION-SEMANAL.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_IN_CARTERA", "valor": str(din_dir), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_IN_GD20", "valor": str(din_dir / "GD20.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_IN_QUERY", "valor": str(din_dir / "QUERY.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_HISTORIAL_VENTAS", "valor": str(fijos_dir / "HISTORIAL VENTAS.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_OUT_VENTAS", "valor": str(rep_dir / "VENTAS.xlsx"), "categoria": "rutas", "activa": True},
+                        {"clave": "PATH_OUT_DESPACHO_MES", "valor": str(rep_dir / "DESPACHO_MES.xlsx"), "categoria": "rutas", "activa": True},
                     ]
                     save_res = bridge.save_env_variables(json.dumps(vars_payload))
                     self.assertEqual(save_res["status"], "ok")
@@ -1733,12 +1751,12 @@ class TestEltPipeline(unittest.TestCase):
                         }))
 
                     self.assertTrue(val_res["ok"], val_res["checks"])
-                    self.assertEqual(len(val_res["routes_summary"]), 3)
+                    self.assertEqual(len(val_res["routes_summary"]), 8)
                     seg_check = next(c for c in val_res["checks"] if c["id"] == "routes_segmentation")
                     self.assertEqual(seg_check["status"], "ok")
 
-                    # 3. Colision entre rutas debe reportar error
-                    vars_payload[-1]["valor"] = str(din_dir)
+                    # 3. Colision entre rutas de salida debe reportar error
+                    vars_payload[-1]["valor"] = str(rep_dir / "VENTAS.xlsx")
                     bridge.save_env_variables(json.dumps(vars_payload))
                     with patch.object(bridge, "test_sql_connection", return_value={"ok": True, "message": "SQL OK"}), \
                          patch.object(bridge, "test_sap_logon", return_value={"ok": True, "message": "SAP OK"}):
@@ -1832,6 +1850,11 @@ class TestEltPipeline(unittest.TestCase):
             with patch.object(state, "STATE_PATH", state_file), \
                  patch.object(EnvConfig, "FIXED_INPUTS_PATH", fijos_dir), \
                  patch.object(EnvConfig, "DYNAMIC_INPUTS_PATH", din_dir), \
+                 patch.object(EnvConfig, "IN_CARTERA_PATH", None), \
+                 patch.object(EnvConfig, "IN_REFERENCIAS_PATH", None), \
+                 patch.object(EnvConfig, "IN_PROYECCION_PATH", None), \
+                 patch.object(EnvConfig, "IN_QUERY_PATH", None), \
+                 patch.object(EnvConfig, "IN_GD20_PATH", None), \
                  patch.object(cartera_pl, "engine", mock_eng), \
                  patch.object(ref_pl, "engine", mock_eng), \
                  patch.object(proy_pl, "engine", mock_eng), \
@@ -1881,6 +1904,7 @@ class TestEltPipeline(unittest.TestCase):
                     self.assertEqual(m_ing_g2.call_count, 1)
 
     def test_exports_no_timestamp_and_atomic_replace(self):
+        import openpyxl
         from sqlalchemy import create_engine, text
         from sqlalchemy.pool import StaticPool
         import itacamba_reportes.core.db.connection as conn_mod
@@ -1889,6 +1913,7 @@ class TestEltPipeline(unittest.TestCase):
         import itacamba_reportes.outputs.ventas_bi.export as v_exp
         import itacamba_reportes.outputs.despacho_bi.export as d_exp
         import itacamba_reportes.outputs.despacho_mes.export as m_exp
+        from itacamba_reportes.outputs.historial_ventas.export import export_ventas_mensual
 
         mem_eng = create_engine(
             "sqlite:///:memory:",
@@ -1901,34 +1926,36 @@ class TestEltPipeline(unittest.TestCase):
 
         try:
             with mem_eng.begin() as conn:
-                conn.execute(text("INSERT INTO int_ventas_bi (ejercicio, documento_comercial, numero_documento, material, version, is_current, valid_from, cd_status) VALUES (2026, 1, 1, 1, 1, 1, '2026-11-01 00:00:00', 'PENDING')"))
+                conn.execute(text("INSERT INTO int_ventas_bi (ejercicio, documento_comercial, numero_documento, material, version, is_current, valid_from, cd_status, anio, mes) VALUES (2026, 1, 1, 1, 1, 1, '2026-11-01 00:00:00', 'PENDING', 2026, 11)"))
                 conn.execute(text("INSERT INTO int_despacho_bi (nro_pedido, cod_destinatario, codigo_cliente, dia, mes, anio) VALUES (1, 1, 1, 15, 11, 2026)"))
                 conn.execute(text("INSERT INTO int_despacho_mes (dia, codigo_cliente, despacho_t, rf, rf_ajustado_im, proyeccion) VALUES (15, 1, 10.0, 5.0, 5.0, 10.0)"))
 
             with tempfile.TemporaryDirectory() as tmp:
                 rep_dir = Path(tmp) / "reports"
                 rep_dir.mkdir()
-                with patch.object(EnvConfig, "REPORTS_OUTPUT_PATH", rep_dir), \
-                     patch.object(EnvConfig, "EXPORT_PATH", rep_dir), \
+                with patch.object(EnvConfig, "OUT_VENTAS_PATH", rep_dir / "VENTAS.xlsx"), \
+                     patch.object(EnvConfig, "OUT_DESPACHO_MES_PATH", rep_dir / "DESPACHO_MES.xlsx"), \
                      patch.object(v_exp, "engine", mem_eng), \
                      patch.object(d_exp, "engine", mem_eng), \
                      patch.object(m_exp, "engine", mem_eng):
-                    p_v = v_exp.export_ventas_bi()
-                    p_d = d_exp.export_despacho_bi()
+                    p_v = export_ventas_mensual()
                     p_m = m_exp.export_despacho_mes(corte_fecha="2026-11-27")
                     # Segunda corrida debe sobrescribir exactamente los mismos nombres sin marca de fecha
-                    p_v2 = v_exp.export_ventas_bi()
+                    p_v2 = export_ventas_mensual()
 
-                    self.assertEqual(p_v.name, "VENTAS_BI.xlsx")
+                    self.assertEqual(p_v.name, "VENTAS.xlsx")
                     self.assertEqual(p_v2, p_v)
-                    self.assertEqual(p_d.name, "DESPACHO_BI.xlsx")
                     self.assertEqual(p_m.name, "DESPACHO_MES.xlsx")
-                    self.assertEqual(sorted(f.name for f in rep_dir.iterdir()), ["DESPACHO_BI.xlsx", "DESPACHO_MES.xlsx", "VENTAS_BI.xlsx"])
+                    self.assertEqual(sorted(f.name for f in rep_dir.iterdir()), ["DESPACHO_MES.xlsx", "VENTAS.xlsx"])
+                    wb = openpyxl.load_workbook(p_v)
+                    try:
+                        self.assertEqual(wb.sheetnames, ["VENTAS BI", "DESPACHOS BI"])
+                    finally:
+                        wb.close()
         finally:
             conn_mod.set_engine(orig_eng)
 
     def test_scd2_multi_line_document_no_collision_and_atomic_tx(self):
-        from datetime import datetime, timedelta
         from sqlalchemy import create_engine, text
         import itacamba_reportes.core.db.connection as conn_mod
         from itacamba_reportes.core.db.base import Base
@@ -1942,22 +1969,20 @@ class TestEltPipeline(unittest.TestCase):
         try:
             with mem_eng.begin() as conn:
                 conn.execute(text("""
-                    INSERT INTO int_gd20 (ejercicio, periodo_contable, documento_comercial, numero_documento, material, numero_cuenta, destinatario, cantidad)
+                    INSERT INTO int_gd20 (ejercicio, periodo_contable, anio, mes, documento_comercial, numero_documento, material, numero_cuenta, destinatario, cantidad)
                     VALUES
-                        (2026, 11, 1001, 5001, 20001, 33111010, 7001, -10.0),
-                        (2026, 11, 1001, 5001, 20001, 33111020, 7001, -2.0)
+                        (2026, 11, 2026, 11, 1001, 5001, 20001, 33111010, 7001, -10.0),
+                        (2026, 11, 2026, 11, 1001, 5001, 20001, 33111020, 7001, -2.0)
                 """))
 
             with patch.object(v_tr, "engine", mem_eng):
                 inserted = v_tr.upsert_ventas_bi_scd2()
                 self.assertEqual(inserted, 2)
 
-                yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
                 with mem_eng.begin() as conn:
-                    conn.execute(text(f"UPDATE int_ventas_bi SET valid_from = '{yesterday}'"))
                     conn.execute(text("UPDATE int_gd20 SET cantidad = -12.0 WHERE numero_cuenta = 33111010"))
 
-                # Atomicidad ante fallo de insercion: si falla bulk_insert_df, NO debe quedar expirada la fila vieja
+                # Atomicidad ante fallo de insercion: si falla bulk_insert_df, NO se pierden las filas previas
                 with patch.object(v_tr, "bulk_insert_df", side_effect=RuntimeError("Fallo simulado VPN")):
                     with self.assertRaises(RuntimeError):
                         v_tr.upsert_ventas_bi_scd2()
@@ -1966,15 +1991,15 @@ class TestEltPipeline(unittest.TestCase):
                     self.assertEqual(live_before, 2)
 
                 updated = v_tr.upsert_ventas_bi_scd2()
-                self.assertEqual(updated, 1)
+                self.assertEqual(updated, 2)
 
             with mem_eng.connect() as conn:
                 active_rows = conn.execute(text(
-                    "SELECT numero_cuenta, cantidad, version FROM int_ventas_bi WHERE is_current = 1 ORDER BY numero_cuenta"
+                    "SELECT numero_cuenta, cantidad FROM int_ventas_bi WHERE is_current = 1 ORDER BY numero_cuenta"
                 )).fetchall()
                 self.assertEqual(len(active_rows), 2)
-                self.assertEqual((active_rows[0][0], float(active_rows[0][1]), active_rows[0][2]), (33111010, -12.0, 2))
-                self.assertEqual((active_rows[1][0], float(active_rows[1][1]), active_rows[1][2]), (33111020, -2.0, 1))
+                self.assertEqual((active_rows[0][0], float(active_rows[0][1])), (33111010, -12.0))
+                self.assertEqual((active_rows[1][0], float(active_rows[1][1])), (33111020, -2.0))
         finally:
             conn_mod.set_engine(orig_eng)
 
@@ -2213,6 +2238,7 @@ class TestEltPipeline(unittest.TestCase):
                 state_file = root / "state.json"
                 with patch.object(state_mod, "STATE_PATH", state_file), \
                      patch.object(EnvConfig, "FIXED_INPUTS_PATH", fijos), \
+                     patch.object(EnvConfig, "IN_REFERENCIAS_PATH", None), \
                      patch.object(ref_pl, "engine", mem_eng), \
                      patch("itacamba_reportes.core.audit.tracker.record_execution"):
                     # 1. Carga inicial
@@ -2433,9 +2459,11 @@ class TestEltPipeline(unittest.TestCase):
             self.assertEqual(len(df), 2)
             self.assertEqual(list(df["Cliente"].astype(str)), ["1001", "1002"])
 
-        # 2. execute_download_all_sap exige PATH_INSUMOS_DINAMICOS sin fallar con TypeError
+        # 2. execute_download_all_sap exige PATH_IN_GD20/PATH_IN_QUERY (o respaldo) sin fallar con TypeError
         fake_mgr = MagicMock()
-        with patch.object(EnvConfig, "DYNAMIC_INPUTS_PATH", None):
+        with patch.object(EnvConfig, "IN_GD20_PATH", None), \
+             patch.object(EnvConfig, "IN_QUERY_PATH", None), \
+             patch.object(EnvConfig, "DYNAMIC_INPUTS_PATH", None):
             with self.assertRaises(ValueError):
                 execute_download_all_sap(fake_mgr, target_dir=None)
 
@@ -2454,6 +2482,198 @@ class TestEltPipeline(unittest.TestCase):
             stage="CLI run-cartera",
             error_message="Fallo simulado CARTERA CLI",
         )
+
+    def test_monthly_layer_auto_promotion_closure_load_historial_and_separated_paths(self):
+        import openpyxl
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.pool import StaticPool
+        import itacamba_reportes.core.db.connection as conn_mod
+        from itacamba_reportes.core.audit.period_control import (
+            consume_historial_export_periods,
+            reset_pending_historial_export,
+        )
+        from itacamba_reportes.core.db.base import Base
+        from itacamba_reportes.core.db.schema import sync_table_views
+        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.cli import export_all_reports_parallel
+        from itacamba_reportes.outputs.despacho_bi import transform as d_tr
+        from itacamba_reportes.outputs.historial_ventas.export import (
+            close_month_and_export_historial,
+            load_historial_ventas_excel,
+        )
+        from itacamba_reportes.outputs.ventas_bi.transform import transform_ventas_bi_month
+
+        mem_eng = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(mem_eng)
+        orig_eng = conn_mod._engine
+        conn_mod.set_engine(mem_eng)
+        sync_table_views()
+        reset_pending_historial_export()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                in_dir = root / "in"
+                hist_dir = root / "hist"
+                out_v_dir = root / "out_ventas"
+                out_d_dir = root / "out_desp"
+                for d in (in_dir, hist_dir, out_v_dir, out_d_dir):
+                    d.mkdir(parents=True, exist_ok=True)
+
+                sqlite_disp_sql = root / "disp_sqlite.sql"
+                sqlite_disp_sql.write_text(
+                    "DELETE FROM [int_despacho_bi];\n"
+                    "INSERT INTO [int_despacho_bi] (centro_origen, cod_material, material, fecha_salida, nro_pedido, cod_destinatario, despacho_t, traslados_t, dia, mes, anio, codigo_cliente) "
+                    "SELECT centro_origen, cod_material, material, fecha_salida, nro_pedido, cod_destinatario, despacho_t, traslados_t, dia, mes, anio, cod_destinatario FROM [int_query];\n",
+                    encoding="utf-8",
+                )
+
+                hist_xlsx = hist_dir / "HISTORIAL VENTAS.xlsx"
+                ventas_xlsx = out_v_dir / "VENTAS.xlsx"
+                dmes_xlsx = out_d_dir / "DESPACHO_MES.xlsx"
+
+                # 1. Crear HISTORIAL VENTAS.xlsx legado de octubre 2026
+                df_hist_v = pd.DataFrame([{
+                    "Ejercicio": 2026,
+                    "Período contable": 10,
+                    "Fe.contabilización": pd.Timestamp("2026-10-15"),
+                    "Documento comercial": 10001,
+                    "Nº documento": 50001,
+                    "Material": 3001,
+                    "VOLUMEN TONELADAS": 12.5,
+                    "INGRESO BRUTO": 9500.0,
+                    "MES": 10,
+                    "AÑO": 2026,
+                    "DPTO": "SANTA CRUZ",
+                }])
+                df_hist_d = pd.DataFrame([{
+                    "Centro Proveedor": "4B05",
+                    "Día natural": pd.Timestamp("2026-10-15"),
+                    "Documento venta": 80001,
+                    "Material": 3001,
+                    "Ds Material": "CEMENTO PORTLAND IF-40 50 KG",
+                    "Despacho(t)": 10.0,
+                    "Traslados (t)": 0.0,
+                    "Mes": 10,
+                    "Año": 2026,
+                    "CODIGO CLIENTE": 9001,
+                    "x": 15,
+                }])
+                with pd.ExcelWriter(hist_xlsx, engine="openpyxl") as writer:
+                    df_hist_v.to_excel(writer, sheet_name="VENTAS", index=False)
+                    df_hist_d.to_excel(writer, sheet_name="DESPACHOS", index=False)
+
+                with patch.object(EnvConfig, "HISTORIAL_VENTAS_PATH", hist_xlsx), \
+                     patch.object(EnvConfig, "OUT_VENTAS_PATH", ventas_xlsx), \
+                     patch.object(EnvConfig, "OUT_DESPACHO_MES_PATH", dmes_xlsx), \
+                     patch.object(d_tr, "SQL_PATH", sqlite_disp_sql):
+                    # 2. Carga inicial idempotente (dos veces no duplica)
+                    load_res_1 = load_historial_ventas_excel()
+                    load_res_2 = load_historial_ventas_excel()
+                    self.assertEqual(load_res_1["periods"], ["2026-10"])
+                    self.assertEqual(load_res_2["periods"], ["2026-10"])
+                    with mem_eng.connect() as conn:
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_ventas_bi")).scalar(), 1)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_despacho_bi")).scalar(), 1)
+
+                    # 3. Corrida diaria noviembre 2026: int_* solo guarda 2026-11, hist_* sigue en 2026-10
+                    with mem_eng.begin() as conn:
+                        conn.execute(text(
+                            "INSERT INTO int_query (fecha_salida, dia, mes, anio, nro_pedido, centro_origen, cod_destinatario, cod_material, material, despacho_t, traslados_t) "
+                            "VALUES ('2026-11-10', 10, 11, 2026, 80002, '4B05', 9002, 3001, 'CEMENTO IF-40', 22.0, 1.0)"
+                        ))
+                        conn.execute(text(
+                            "INSERT INTO int_gd20 (ejercicio, periodo_contable, fe_contabilizacion, dia, mes, anio, documento_comercial, numero_documento, material, volumen_toneladas, ingreso_bruto, dpto) "
+                            "VALUES (2026, 11, '2026-11-10', 10, 11, 2026, 10002, 50002, 3001, 22.0, 15000.0, 'GENERIC')"
+                        ))
+                        conn.execute(text(
+                            "INSERT INTO int_despacho_mes (dia, codigo_cliente, despacho_t, rf, rf_ajustado_im, proyeccion) "
+                            "VALUES (10, 9002, 22.0, 20.0, 20.0, 22.0)"
+                        ))
+
+                    d_tr.transform_despacho_bi()
+                    transform_ventas_bi_month()
+                    hist_mtime_before = hist_xlsx.stat().st_mtime_ns
+                    export_all_reports_parallel()
+                    hist_mtime_after = hist_xlsx.stat().st_mtime_ns
+
+                    # En corrida diaria del mismo mes NO reescribe HISTORIAL VENTAS.xlsx
+                    self.assertEqual(hist_mtime_before, hist_mtime_after)
+                    self.assertTrue(ventas_xlsx.exists())
+                    self.assertTrue(dmes_xlsx.exists())
+                    wb_v = openpyxl.load_workbook(ventas_xlsx)
+                    try:
+                        self.assertEqual(wb_v.sheetnames, ["VENTAS BI", "DESPACHOS BI"])
+                        self.assertEqual(wb_v["VENTAS BI"].max_row, 2)
+                        self.assertEqual(wb_v["DESPACHOS BI"].max_row, 2)
+                    finally:
+                        wb_v.close()
+
+                    with mem_eng.connect() as conn:
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM vw_ventas_bi")).scalar(), 2)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM vw_despacho_bi")).scalar(), 2)
+
+                    # 4. Cambio automatico de mes: llega diciembre 2026 -> noviembre debe pasar a hist_* antes de truncar
+                    with mem_eng.begin() as conn:
+                        conn.execute(text("DELETE FROM int_query"))
+                        conn.execute(text("DELETE FROM int_gd20"))
+                        conn.execute(text(
+                            "INSERT INTO int_query (fecha_salida, dia, mes, anio, nro_pedido, centro_origen, cod_destinatario, cod_material, material, despacho_t, traslados_t) "
+                            "VALUES ('2026-12-03', 3, 12, 2026, 80003, '4B05', 9003, 3001, 'CEMENTO IF-40', 30.0, 0.0)"
+                        ))
+                        conn.execute(text(
+                            "INSERT INTO int_gd20 (ejercicio, periodo_contable, fe_contabilizacion, dia, mes, anio, documento_comercial, numero_documento, material, volumen_toneladas, ingreso_bruto, dpto) "
+                            "VALUES (2026, 12, '2026-12-03', 3, 12, 2026, 10003, 50003, 3001, 30.0, 21000.0, 'SANTA CRUZ')"
+                        ))
+
+                    d_tr.transform_despacho_bi()
+                    transform_ventas_bi_month()
+                    export_all_reports_parallel()
+
+                    # Verificar promocion automatica de noviembre y separacion estricta diciembre vs historico
+                    with mem_eng.connect() as conn:
+                        self.assertEqual(
+                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM int_ventas_bi ORDER BY anio, mes")).fetchall()],
+                            [(2026, 12)],
+                        )
+                        self.assertEqual(
+                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM int_despacho_bi ORDER BY anio, mes")).fetchall()],
+                            [(2026, 12)],
+                        )
+                        self.assertEqual(
+                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM hist_ventas_bi ORDER BY anio, mes")).fetchall()],
+                            [(2026, 10), (2026, 11)],
+                        )
+                        self.assertEqual(
+                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM hist_despacho_bi ORDER BY anio, mes")).fetchall()],
+                            [(2026, 10), (2026, 11)],
+                        )
+
+                    wb_h = openpyxl.load_workbook(hist_xlsx)
+                    try:
+                        self.assertEqual(wb_h.sheetnames, ["VENTAS", "DESPACHOS"])
+                        self.assertEqual(wb_h["VENTAS"].max_row, 3)  # header + oct + nov
+                        self.assertEqual(wb_h["DESPACHOS"].max_row, 3)  # header + oct + nov
+                    finally:
+                        wb_h.close()
+
+                    # 5. Cierre explicito de diciembre 2026 consolida sin duplicar
+                    close_res = close_month_and_export_historial(2026, 12)
+                    self.assertTrue(close_res["consolidated"])
+                    consume_historial_export_periods()
+                    with mem_eng.connect() as conn:
+                        self.assertEqual(
+                            [(r[0], r[1], r[2]) for r in conn.execute(text("SELECT anio, mes, status FROM etl_period_control ORDER BY anio, mes")).fetchall()],
+                            [(2026, 10, "CLOSED"), (2026, 11, "CLOSED"), (2026, 12, "CLOSED")],
+                        )
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_ventas_bi")).scalar(), 3)
+        finally:
+            reset_pending_historial_export()
+            conn_mod.set_engine(orig_eng)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 import pandas as pd
 from sqlalchemy import text
 
@@ -13,8 +14,23 @@ from itacamba_reportes.core.settings import EnvConfig
 logger = logging.getLogger(__name__)
 
 
-def get_ventas_bi_dataframe() -> pd.DataFrame:
-    query = """
+def get_ventas_bi_dataframe(
+    anio: int | None = None,
+    mes: int | None = None,
+    from_history: bool = False,
+) -> pd.DataFrame:
+    table_name = "hist_ventas_bi" if from_history else "int_ventas_bi"
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if not from_history:
+        clauses.append("is_current = 1")
+    if anio is not None and mes is not None:
+        clauses.append("anio = :anio AND mes = :mes")
+        params["anio"] = int(anio)
+        params["mes"] = int(mes)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    query = f"""
     SELECT 
         ejercicio, sociedad, organizacion_ventas, centro, division, oficina_ventas,
         canal_distribucion, sector, numero_cuenta, centro_beneficio, material,
@@ -32,12 +48,12 @@ def get_ventas_bi_dataframe() -> pd.DataFrame:
         dpto, region_m, ingreso_bruto, dpto_pagador, localidad_pagador,
         codigo_cliente, bonificaciones, centro_distribucion, zona_entrega,
         nombre_destinatario
-    FROM int_ventas_bi
-    WHERE is_current = 1
+    FROM [{table_name}]
+    {where_sql}
     ORDER BY fe_contabilizacion DESC, documento_comercial;
     """
     with engine.connect() as conn:
-        df = pd.read_sql(query, conn)
+        df = pd.read_sql(text(query), conn, params=params)
 
     # Reemplazo de regla Power Query: GENERIC -> EXPORTACION
     if "dpto" in df.columns:
@@ -48,14 +64,26 @@ def get_ventas_bi_dataframe() -> pd.DataFrame:
         df["dpto_pagador"] = df["dpto_pagador"].replace({"GENERIC": "EXPORTACION"})
 
     mapped = map_export_columns(df, VENTAS_BI_MAPPING)
-    logger.info("VENTAS BI generado para exportación con %d columnas (esperadas: %d)", len(mapped.columns), len(VENTAS_BI_MAPPING))
+    logger.info(
+        "VENTAS BI (%s) generado para exportación con %d filas x %d columnas (esperadas: %d)",
+        "histórico" if from_history else "mes en curso",
+        len(mapped),
+        len(mapped.columns),
+        len(VENTAS_BI_MAPPING),
+    )
     return mapped
 
 
-def export_ventas_bi(return_df: bool = False, timestamped: bool = False) -> Path | tuple[Path, pd.DataFrame]:
+def export_ventas_bi(
+    return_df: bool = False,
+    timestamped: bool = False,
+    anio: int | None = None,
+    mes: int | None = None,
+) -> Path | tuple[Path, pd.DataFrame]:
     logger.info("Exportando VENTAS BI a Excel...")
-    df = get_ventas_bi_dataframe()
-    exporter = ExcelReportExporter(EnvConfig.require_reports_output_path())
+    df = get_ventas_bi_dataframe(anio=anio, mes=mes, from_history=False)
+    out_dir, _ = EnvConfig.require_out_ventas_target()
+    exporter = ExcelReportExporter(out_dir)
     path = exporter.export(df, "VENTAS_BI", timestamped=timestamped)
     if return_df:
         return path, df

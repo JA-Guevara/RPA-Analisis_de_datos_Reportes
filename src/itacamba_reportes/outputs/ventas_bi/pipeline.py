@@ -5,17 +5,22 @@ from time import perf_counter
 from typing import Any
 
 from itacamba_reportes.core.audit.tracker import record_execution
-from itacamba_reportes.outputs.ventas_bi.transform import upsert_ventas_bi_scd2
+from itacamba_reportes.outputs.ventas_bi.transform import transform_ventas_bi_month
 from itacamba_reportes.outputs.ventas_bi.export import export_ventas_bi
 
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(force_rebuild: bool = False, do_export: bool = True, return_df: bool = False) -> dict[str, Any]:
+def run_pipeline(
+    force_rebuild: bool = False,
+    do_export: bool = True,
+    return_df: bool = False,
+    is_closure: bool = False,
+) -> dict[str, Any]:
     t0 = perf_counter()
-    logger.info("=== Iniciando pipeline VENTAS BI (Histórico SCD2) ===")
+    logger.info("=== Iniciando pipeline VENTAS BI (Mes en curso) ===")
     try:
-        affected_rows = upsert_ventas_bi_scd2(force_rebuild=force_rebuild)
+        affected_rows = transform_ventas_bi_month(force_rebuild=force_rebuild, is_closure=is_closure)
         export_file = None
         df = None
         if do_export:
@@ -26,7 +31,7 @@ def run_pipeline(force_rebuild: bool = False, do_export: bool = True, return_df:
         duration = perf_counter() - t0
         record_execution("ventas_bi", "SUCCESS", affected_rows, duration, f"affected={affected_rows}, export={export_file}")
         logger.info("=== Pipeline VENTAS BI completado exitosamente: %d filas en %.2fs ===", affected_rows, duration)
-        res = {"int_ventas_bi": affected_rows}
+        res: dict[str, Any] = {"int_ventas_bi": affected_rows}
         if return_df:
             res["df"] = df
         return res

@@ -20,23 +20,35 @@ from itacamba_reportes.core.logging_config import setup_logging
 from itacamba_reportes.outputs.ventas_bi.pipeline import run_pipeline as run_ventas_bi
 from itacamba_reportes.outputs.despacho_bi.pipeline import run_pipeline as run_despacho_bi
 from itacamba_reportes.outputs.despacho_mes.pipeline import run_pipeline as run_despacho_mes
-from itacamba_reportes.outputs.historial_ventas.export import export_historial_ventas
+from itacamba_reportes.core.audit.period_control import (
+    consume_historial_export_periods,
+    reset_pending_historial_export,
+)
+from itacamba_reportes.outputs.historial_ventas.export import (
+    close_month_and_export_historial,
+    export_historial_ventas,
+    export_ventas_mensual,
+    load_historial_ventas_excel,
+)
 
 logger = setup_logging()
 
 
-def export_all_reports_parallel(corte_fecha: str | None = None) -> None:
-    logger.info("--> Iniciando EXPORTACIONES en paralelo (reutilizando DataFrames en memoria)...")
+def export_all_reports_parallel(
+    corte_fecha: str | None = None,
+    is_fin_de_mes: bool = False,
+    force_historial: bool = False,
+) -> None:
+    logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx)...")
     t_exp = perf_counter()
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from itacamba_reportes.outputs.ventas_bi.export import export_ventas_bi
-    from itacamba_reportes.outputs.despacho_bi.export import export_despacho_bi
+    from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
+    from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
     from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes
-    from itacamba_reportes.outputs.historial_ventas.export import export_historial_ventas
 
     tasks = {
-        "VENTAS BI": lambda: export_ventas_bi(return_df=True),
-        "DESPACHO BI": lambda: export_despacho_bi(return_df=True),
+        "VENTAS BI DF": lambda: get_ventas_bi_dataframe(from_history=False),
+        "DESPACHO BI DF": lambda: get_despacho_bi_dataframe(from_history=False),
         "DESPACHO MES": lambda: export_despacho_mes(corte_fecha=corte_fecha) if corte_fecha else export_despacho_mes(),
     }
 
@@ -48,17 +60,26 @@ def export_all_reports_parallel(corte_fecha: str | None = None) -> None:
             try:
                 res = future.result()
                 results[name] = res
-                out_file = res[0] if isinstance(res, tuple) else res
-                logger.info("Exportación completada: %s -> %s", name, getattr(out_file, "name", out_file))
+                if name == "DESPACHO MES":
+                    logger.info("Exportación completada: DESPACHO MES -> %s", getattr(res, "name", res))
             except Exception as exc:
                 logger.error("Fallo crítico en exportación %s: %s", name, exc)
                 raise
 
-    _, df_ventas = results["VENTAS BI"]  # type: ignore[misc]
-    _, df_despachos = results["DESPACHO BI"]  # type: ignore[misc]
-    hist_path = export_historial_ventas(df_ventas=df_ventas, df_despachos=df_despachos)
-    logger.info("Exportación completada: HISTORIAL VENTAS -> %s", getattr(hist_path, "name", hist_path))
-    logger.info("Todas las exportaciones paralelas completadas exitosamente en %.2fs", perf_counter() - t_exp)
+    df_ventas = results["VENTAS BI DF"]  # type: ignore[assignment]
+    df_despachos = results["DESPACHO BI DF"]  # type: ignore[assignment]
+    ventas_path = export_ventas_mensual(df_ventas=df_ventas, df_despachos=df_despachos)
+    logger.info("Exportación completada: %s (hojas VENTAS BI y DESPACHOS BI del mes)", getattr(ventas_path, "name", ventas_path))
+
+    if is_fin_de_mes:
+        close_month_and_export_historial(export_excel=False)
+
+    pending_periods = consume_historial_export_periods()
+    if pending_periods or is_fin_de_mes or force_historial:
+        hist_path = export_historial_ventas(from_history=True)
+        logger.info("Actualización histórica completada: %s -> %s", getattr(hist_path, "name", hist_path), hist_path)
+
+    logger.info("Todas las exportaciones completadas exitosamente en %.2fs", perf_counter() - t_exp)
 
 
 _CLI_ALERT_COMMANDS = frozenset({
@@ -72,6 +93,8 @@ _CLI_ALERT_COMMANDS = frozenset({
     "run-despacho-bi",
     "run-despacho-mes",
     "export-historial",
+    "load-historial",
+    "close-month",
     "run-all",
 })
 
@@ -91,6 +114,7 @@ def run_all(
     corte_fecha: str | None = None,
 ) -> int:
     t0 = perf_counter()
+    reset_pending_historial_export()
     logger.info("==================================================")
     logger.info("=== EJECUCIÓN GENERAL DE TODOS LOS PIPELINES   ===")
     logger.info("==================================================")
@@ -101,10 +125,13 @@ def run_all(
         ("QUERY", lambda: run_query(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, force=force)),
         ("PROYECCION", lambda: run_proyeccion(force=force)),
         ("GD20", lambda: run_gd20(is_fin_de_mes=is_fin_de_mes, corte_fecha=corte_fecha, force=force)),
-        ("VENTAS BI (Transformación BD)", lambda: run_ventas_bi(do_export=False)),
-        ("DESPACHO BI (Transformación BD)", lambda: run_despacho_bi(do_export=False)),
+        ("VENTAS BI (Capa mensual BD)", lambda: run_ventas_bi(do_export=False, is_closure=is_fin_de_mes)),
+        ("DESPACHO BI (Capa mensual BD)", lambda: run_despacho_bi(do_export=False, is_closure=is_fin_de_mes)),
         ("DESPACHO MES (Transformación BD)", lambda: run_despacho_mes(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, do_export=False)),
-        ("EXPORTACIONES (En Paralelo)", lambda: export_all_reports_parallel(corte_fecha=corte_fecha) if corte_fecha else export_all_reports_parallel()),
+        (
+            "EXPORTACIONES (En Paralelo)",
+            lambda: export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes),
+        ),
     ]
 
     for name, func in steps:
@@ -194,14 +221,21 @@ def main(argv: list[str] | None = None) -> int:
     p_gd20.add_argument("--force", action="store_true", help="Fuerza la ejecución completa (compatibilidad).")
     p_gd20.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD para excluir filas de esa fecha en adelante.")
 
-    subparsers.add_parser("run-ventas-bi", help="Pipeline VENTAS BI -> acumula histórico SCD2 y exporta.")
-    subparsers.add_parser("run-despacho-bi", help="Pipeline DESPACHO BI -> acumula histórico real y exporta.")
+    subparsers.add_parser("run-ventas-bi", help="Pipeline VENTAS BI -> capa mensual int_ventas_bi y exporta.")
+    subparsers.add_parser("run-despacho-bi", help="Pipeline DESPACHO BI -> capa mensual int_despacho_bi y exporta.")
     p_dmes = subparsers.add_parser("run-despacho-mes", help="Pipeline DESPACHO MES -> resumen mensual y proyección.")
     p_dmes.add_argument("--fin-de-mes", action="store_true", help="Incluye todos los días hasta el cierre.")
     p_dmes.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
-    subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) para Power BI.")
+    subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) desde tablas históricas.")
+    p_load_hist = subparsers.add_parser("load-historial", help="Importa HISTORIAL VENTAS.xlsx inicial hacia hist_ventas_bi y hist_despacho_bi.")
+    p_load_hist.add_argument("--file", default=None, help="Ruta manual de HISTORIAL VENTAS.xlsx (por defecto PATH_HISTORIAL_VENTAS).")
+    p_load_hist.add_argument("--before", default=None, help="Importar solo períodos anteriores a YYYY-MM (ej: 2026-12).")
+    p_load_hist.add_argument("--replace-all", action="store_true", help="Reemplaza todo el histórico existente en BD.")
+    p_close_m = subparsers.add_parser("close-month", help="Consolida el mes en curso hacia tablas históricas y regenera HISTORIAL VENTAS.xlsx.")
+    p_close_m.add_argument("--year", type=int, default=None, help="Año del período a consolidar.")
+    p_close_m.add_argument("--month", type=int, default=None, help="Mes del período a consolidar (1..12).")
 
-    p_all = subparsers.add_parser("run-all", help="Ejecuta todos los pipelines con exportaciones en paralelo.")
+    p_all = subparsers.add_parser("run-all", help="Ejecuta todos los pipelines y exporta VENTAS.xlsx + DESPACHO_MES.xlsx.")
     p_all.add_argument("--fin-de-mes", action="store_true", help="Conserva las filas de la fecha actual para cierre.")
     p_all.add_argument("--force", action="store_true", help="Fuerza la ejecución completa (compatibilidad).")
     p_all.add_argument("--force-cartera", action="store_true", help="Fuerza re-ingesta de cartera ignorando cache.")
@@ -243,16 +277,16 @@ def main(argv: list[str] | None = None) -> int:
             session_mgr = SapSessionManager()
             tx = (args.transaction or "").strip().lower()
             close_at_end = not bool(args.keep_open)
-            resolved_target_dir = args.target_dir or EnvConfig.require_dynamic_inputs_path()
 
             if tx == "cartera":
+                resolved_target_dir = args.target_dir or EnvConfig.require_cartera_path()
                 CONFIG_CARTERA.to_download_config(target_dir=resolved_target_dir)
                 return 1
 
             if tx in ("all", "batch", "todos"):
                 execute_download_all_sap(
                     session_manager=session_mgr,
-                    target_dir=resolved_target_dir,
+                    target_dir=args.target_dir,
                     period_gd20=args.period_low,
                     period_high_gd20=args.period_high,
                     year_gd20=args.year,
@@ -263,12 +297,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if tx in ("zvcsd381", "zbcs", "query"):
+                q_dir, q_name = (args.target_dir, None) if args.target_dir else EnvConfig.resolve_sap_query_target()
                 cfg = CONFIG_QUERY.to_download_config(
-                    target_dir=resolved_target_dir,
+                    target_dir=q_dir,
                     date_from_override=args.date_from,
                     date_to_override=args.date_to,
                     period_override=args.period_low,
                 )
+                if q_name and (not args.filename or args.filename == "EXPORT"):
+                    cfg.export_filename = q_name
                 if args.variant:
                     cfg.variant = args.variant
                 if args.layout_row is not None:
@@ -276,12 +313,15 @@ def main(argv: list[str] | None = None) -> int:
                 if args.filename and args.filename != "EXPORT":
                     cfg.export_filename = args.filename
             elif tx == "gd20":
+                gd20_dir, gd20_name = (args.target_dir, None) if args.target_dir else EnvConfig.resolve_sap_gd20_target()
                 cfg = CONFIG_GD20.to_download_config(
-                    target_dir=resolved_target_dir,
+                    target_dir=gd20_dir,
                     period_override=args.period_low,
                     period_high_override=args.period_high,
                     year_override=args.year,
                 )
+                if gd20_name and (not args.filename or args.filename == "EXPORT"):
+                    cfg.export_filename = gd20_name
                 if args.variant:
                     cfg.variant = args.variant
                 if args.ledger:
@@ -293,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.filename and args.filename != "EXPORT":
                     cfg.export_filename = args.filename
             else:
+                resolved_target_dir = args.target_dir or EnvConfig.resolve_sap_gd20_target()[0]
                 cfg = SapDownloadConfig(
                     transaction=args.transaction,
                     variant=args.variant,
@@ -405,7 +446,23 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run-despacho-mes":
             run_despacho_mes(is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha)
         elif args.command == "export-historial":
-            export_historial_ventas()
+            export_historial_ventas(from_history=True)
+        elif args.command == "load-historial":
+            only_before = None
+            if args.before:
+                parts = str(args.before).strip().split("-")
+                if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                    raise ValueError(f"Formato inválido para --before (esperado YYYY-MM): {args.before}")
+                only_before = (int(parts[0]), int(parts[1]))
+            res = load_historial_ventas_excel(
+                file_path=Path(args.file) if args.file else None,
+                only_before_period=only_before,
+                replace_all=bool(args.replace_all),
+            )
+            logger.info("Histórico cargado exitosamente: %s", res)
+        elif args.command == "close-month":
+            res = close_month_and_export_historial(anio=args.year, mes=args.month, export_excel=True)
+            logger.info("Cierre mensual consolidado exitosamente: %s", res)
         elif args.command == "run-all":
             force_all = getattr(args, "force", False)
             force_c = getattr(args, "force_cartera", False)

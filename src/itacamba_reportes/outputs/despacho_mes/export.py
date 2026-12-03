@@ -81,5 +81,6 @@ def export_despacho_mes(
     df = map_export_columns(df, DESPACHO_MES_MAPPING)
     logger.info("DESPACHO MES generado para exportación con %d columnas (esperadas: %d)", len(df.columns), len(DESPACHO_MES_MAPPING))
 
-    exporter = ExcelReportExporter(EnvConfig.require_reports_output_path())
-    return exporter.export(df, "DESPACHO_MES", timestamped=timestamped)
+    out_dir, out_name = EnvConfig.require_out_despacho_mes_target()
+    exporter = ExcelReportExporter(out_dir)
+    return exporter.export(df, Path(out_name).stem, timestamped=timestamped)

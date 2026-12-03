@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 import pandas as pd
+from sqlalchemy import text
 
 from itacamba_reportes.core.db.connection import engine
 from itacamba_reportes.core.io.column_mappings import DESPACHO_BI_MAPPING, map_export_columns
@@ -12,8 +14,20 @@ from itacamba_reportes.core.settings import EnvConfig
 logger = logging.getLogger(__name__)
 
 
-def get_despacho_bi_dataframe() -> pd.DataFrame:
-    query = """
+def get_despacho_bi_dataframe(
+    anio: int | None = None,
+    mes: int | None = None,
+    from_history: bool = False,
+) -> pd.DataFrame:
+    table_name = "hist_despacho_bi" if from_history else "int_despacho_bi"
+    params: dict[str, Any] = {}
+    where_sql = ""
+    if anio is not None and mes is not None:
+        where_sql = "WHERE anio = :anio AND mes = :mes"
+        params["anio"] = int(anio)
+        params["mes"] = int(mes)
+
+    query = f"""
     SELECT 
         centro_origen, ds_centro_origen, cod_material, material,
         fecha_salida, nro_pedido, cod_destinatario, nom_destinatario,
@@ -36,21 +50,34 @@ def get_despacho_bi_dataframe() -> pd.DataFrame:
         cod_pagador, pagador, precio_pedido, unidad_entrega,
         fecha_facturacion, nro_factura, tipo_pos_pedido,
         documento_referencia, codigo_ferretero, rt
-    FROM int_despacho_bi
-    ORDER BY dia DESC, nro_pedido;
+    FROM [{table_name}]
+    {where_sql}
+    ORDER BY anio DESC, mes DESC, dia DESC, nro_pedido;
     """
     with engine.connect() as conn:
-        df = pd.read_sql(query, conn)
+        df = pd.read_sql(text(query), conn, params=params)
 
     mapped = map_export_columns(df, DESPACHO_BI_MAPPING)
-    logger.info("DESPACHO BI generado para exportación con %d columnas (esperadas: %d)", len(mapped.columns), len(DESPACHO_BI_MAPPING))
+    logger.info(
+        "DESPACHO BI (%s) generado para exportación con %d filas x %d columnas (esperadas: %d)",
+        "histórico" if from_history else "mes en curso",
+        len(mapped),
+        len(mapped.columns),
+        len(DESPACHO_BI_MAPPING),
+    )
     return mapped
 
 
-def export_despacho_bi(return_df: bool = False, timestamped: bool = False) -> Path | tuple[Path, pd.DataFrame]:
+def export_despacho_bi(
+    return_df: bool = False,
+    timestamped: bool = False,
+    anio: int | None = None,
+    mes: int | None = None,
+) -> Path | tuple[Path, pd.DataFrame]:
     logger.info("Exportando DESPACHO BI a Excel (79 columnas oficiales)...")
-    df = get_despacho_bi_dataframe()
-    exporter = ExcelReportExporter(EnvConfig.require_reports_output_path())
+    df = get_despacho_bi_dataframe(anio=anio, mes=mes, from_history=False)
+    out_dir, _ = EnvConfig.require_out_ventas_target()
+    exporter = ExcelReportExporter(out_dir)
     path = exporter.export(df, "DESPACHO_BI", timestamped=timestamped)
     if return_df:
         return path, df

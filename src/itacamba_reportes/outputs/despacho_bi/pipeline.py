@@ -11,11 +11,15 @@ from itacamba_reportes.outputs.despacho_bi.export import export_despacho_bi
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(do_export: bool = True, return_df: bool = False) -> dict[str, Any]:
+def run_pipeline(
+    do_export: bool = True,
+    return_df: bool = False,
+    is_closure: bool = False,
+) -> dict[str, Any]:
     t0 = perf_counter()
-    logger.info("=== Iniciando pipeline DESPACHO BI ===")
+    logger.info("=== Iniciando pipeline DESPACHO BI (Mes en curso) ===")
     try:
-        affected_rows = transform_despacho_bi()
+        affected_rows = transform_despacho_bi(is_closure=is_closure)
         export_file = None
         df = None
         if do_export:
@@ -26,7 +30,7 @@ def run_pipeline(do_export: bool = True, return_df: bool = False) -> dict[str, A
         duration = perf_counter() - t0
         record_execution("despacho_bi", "SUCCESS", affected_rows, duration, f"affected={affected_rows}, export={export_file}")
         logger.info("=== Pipeline DESPACHO BI completado exitosamente: %d filas en %.2fs ===", affected_rows, duration)
-        res = {"int_despacho_bi": affected_rows}
+        res: dict[str, Any] = {"int_despacho_bi": affected_rows}
         if return_df:
             res["df"] = df
         return res

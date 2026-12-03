@@ -103,11 +103,30 @@ class BotBridge:
         else:
             EnvConfig.reload(None)
         return {
+            "PATH_IN_REFERENCIAS": str(EnvConfig.IN_REFERENCIAS_PATH) if EnvConfig.IN_REFERENCIAS_PATH else "",
+            "PATH_IN_PROYECCION": str(EnvConfig.IN_PROYECCION_PATH) if EnvConfig.IN_PROYECCION_PATH else "",
+            "PATH_IN_CARTERA": str(EnvConfig.IN_CARTERA_PATH) if EnvConfig.IN_CARTERA_PATH else "",
+            "PATH_IN_GD20": str(EnvConfig.IN_GD20_PATH) if EnvConfig.IN_GD20_PATH else "",
+            "PATH_IN_QUERY": str(EnvConfig.IN_QUERY_PATH) if EnvConfig.IN_QUERY_PATH else "",
+            "PATH_HISTORIAL_VENTAS": str(EnvConfig.HISTORIAL_VENTAS_PATH) if EnvConfig.HISTORIAL_VENTAS_PATH else "",
+            "PATH_OUT_VENTAS": str(EnvConfig.OUT_VENTAS_PATH) if EnvConfig.OUT_VENTAS_PATH else "",
+            "PATH_OUT_DESPACHO_MES": str(EnvConfig.OUT_DESPACHO_MES_PATH) if EnvConfig.OUT_DESPACHO_MES_PATH else "",
             "PATH_INSUMOS_FIJOS": str(EnvConfig.FIXED_INPUTS_PATH) if EnvConfig.FIXED_INPUTS_PATH else "",
             "PATH_INSUMOS_DINAMICOS": str(EnvConfig.DYNAMIC_INPUTS_PATH) if EnvConfig.DYNAMIC_INPUTS_PATH else "",
             "PATH_REPORTES_SALIDA": str(EnvConfig.REPORTS_OUTPUT_PATH) if EnvConfig.REPORTS_OUTPUT_PATH else "",
             "PATH_LOGS_STORAGE": str(EnvConfig.LOG_PATH),
         }
+
+    def _scan_unique_paths(self, path_strs: list[str]) -> list[dict[str, Any]]:
+        seen: dict[str, dict[str, Any]] = {}
+        for p_str in path_strs:
+            if not p_str:
+                continue
+            for item in self._scan_directory_files(p_str):
+                seen[str(item.get("ruta_completa") or item["nombre"])] = item
+        items = list(seen.values())
+        items.sort(key=lambda x: str(x.get("modificado") or ""), reverse=True)
+        return items
 
     def get_initial_state(self) -> dict[str, Any]:
         # Obtiene la configuración real de .env, escanea los archivos existentes en disco
@@ -115,17 +134,45 @@ class BotBridge:
         load_dotenv(ENV_FILE_PATH, override=True)
         env_vars = self._read_env_file()
         paths = self._resolve_storage_paths()
-        fijos_path = paths["PATH_INSUMOS_FIJOS"]
-        dinamicos_path = paths["PATH_INSUMOS_DINAMICOS"]
-        reportes_path = paths["PATH_REPORTES_SALIDA"]
+
+        archivos_por_clave = {
+            key: self._scan_directory_files(paths[key])
+            for key in (
+                "PATH_IN_REFERENCIAS",
+                "PATH_IN_PROYECCION",
+                "PATH_IN_CARTERA",
+                "PATH_IN_GD20",
+                "PATH_IN_QUERY",
+                "PATH_HISTORIAL_VENTAS",
+                "PATH_OUT_VENTAS",
+                "PATH_OUT_DESPACHO_MES",
+            )
+        }
+        archivos_fijos = self._scan_unique_paths([
+            paths["PATH_IN_REFERENCIAS"] or paths["PATH_INSUMOS_FIJOS"],
+            paths["PATH_IN_PROYECCION"] or paths["PATH_INSUMOS_FIJOS"],
+            paths["PATH_HISTORIAL_VENTAS"] or paths["PATH_INSUMOS_FIJOS"],
+        ])
+        archivos_dinamicos = self._scan_unique_paths([
+            paths["PATH_IN_GD20"] or paths["PATH_INSUMOS_DINAMICOS"],
+            paths["PATH_IN_QUERY"] or paths["PATH_INSUMOS_DINAMICOS"],
+            paths["PATH_IN_CARTERA"] or paths["PATH_INSUMOS_DINAMICOS"],
+        ])
+        archivos_reportes = self._scan_unique_paths([
+            paths["PATH_OUT_VENTAS"] or paths["PATH_REPORTES_SALIDA"],
+            paths["PATH_OUT_DESPACHO_MES"] or paths["PATH_REPORTES_SALIDA"],
+            paths["PATH_HISTORIAL_VENTAS"],
+            paths["PATH_REPORTES_SALIDA"],
+        ])
 
         return {
             "status": "ok",
             "env_vars": env_vars,
             "paths": paths,
-            "archivos_fijos": self._scan_directory_files(fijos_path),
-            "archivos_dinamicos": self._scan_directory_files(dinamicos_path),
-            "archivos_reportes": self._scan_directory_files(reportes_path),
+            "archivos_por_clave": archivos_por_clave,
+            "archivos_fijos": archivos_fijos,
+            "archivos_dinamicos": archivos_dinamicos,
+            "archivos_reportes": archivos_reportes,
             "mapeos_reales": self.get_real_mappings(),
             "scheduler_active": self._scheduler_active,
             "schedule_status": self.get_schedule_status(),
@@ -180,8 +227,10 @@ class BotBridge:
 
     def _run_pipeline_worker(self, params: dict[str, Any]) -> None:
         # Trabajador que ejecuta secuencialmente las 6 etapas reales del bot.
+        from itacamba_reportes.core.audit.period_control import reset_pending_historial_export
         from itacamba_reportes.core.settings import EnvConfig
 
+        reset_pending_historial_export()
         if ENV_FILE_PATH.exists():
             EnvConfig.sync_from_env_file(ENV_FILE_PATH)
         else:
@@ -214,7 +263,10 @@ class BotBridge:
                 fecha_desde=fecha_desde,
                 incluir_hasta=incluir_hoy,
             )),
-            (6, "Exportación Reportes BI en Paralelo", lambda: self._step_exportaciones(corte_fecha=corte_fecha)),
+            (6, "Exportación Reportes BI en Paralelo", lambda: self._step_exportaciones(
+                corte_fecha=corte_fecha,
+                is_fin_de_mes=is_fin_de_mes,
+            )),
         ]
 
         try:
@@ -365,16 +417,18 @@ class BotBridge:
             from itacamba_reportes.core.settings import EnvConfig
 
             self._resolve_storage_paths()
-            dinamicos_dir = EnvConfig.require_dynamic_inputs_path()
-            try:
-                dinamicos_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                raise PermissionError(
-                    f"SQL Server respondió bien, pero no se pudo acceder o crear la carpeta PATH_INSUMOS_DINAMICOS ('{dinamicos_dir}') para descargar SAP: {exc}. "
-                    "Verifica en Configuración (.env) que la ruta pertenezca al usuario actual de Windows y que OneDrive esté conectado."
-                ) from exc
+            gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
+            query_dir, _ = EnvConfig.resolve_sap_query_target()
+            for label_key, sap_dir in (("PATH_IN_GD20", gd20_dir), ("PATH_IN_QUERY", query_dir)):
+                try:
+                    sap_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise PermissionError(
+                        f"SQL Server respondió bien, pero no se pudo acceder o crear la carpeta de {label_key} ('{sap_dir}') para descargar SAP: {exc}. "
+                        "Verifica en Configuración (.env) que la ruta pertenezca al usuario actual de Windows y que OneDrive esté conectado."
+                    ) from exc
             execute_download_all_sap(
-                target_dir=dinamicos_dir,
+                target_dir=None,
                 period_gd20=p_low,
                 period_high_gd20=p_high,
                 year_gd20=y_low,
@@ -407,7 +461,7 @@ class BotBridge:
             is_fin_de_mes=is_fin_de_mes,
             incluir_hasta=incluir_hasta,
         )
-        run_dbi(do_export=False)
+        run_dbi(do_export=False, is_closure=is_fin_de_mes)
         run_dmes(
             corte_fecha=corte_fecha,
             is_fin_de_mes=is_fin_de_mes,
@@ -430,14 +484,18 @@ class BotBridge:
             fecha_desde=fecha_desde,
             incluir_hasta=incluir_hasta,
         )
-        run_vbi(do_export=False)
+        run_vbi(do_export=False, is_closure=is_fin_de_mes)
 
-    def _step_exportaciones(self, corte_fecha: str | None = None) -> None:
+    def _step_exportaciones(
+        self,
+        corte_fecha: str | None = None,
+        is_fin_de_mes: bool = False,
+    ) -> None:
         from itacamba_reportes.cli import export_all_reports_parallel
         if corte_fecha:
-            export_all_reports_parallel(corte_fecha=corte_fecha)
+            export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes)
         else:
-            export_all_reports_parallel()
+            export_all_reports_parallel(is_fin_de_mes=is_fin_de_mes)
 
     def stop_pipeline(self) -> dict[str, Any]:
         # Solicita la detención de la corrida actual.
@@ -971,16 +1029,17 @@ class BotBridge:
 
             try:
                 self._resolve_storage_paths()
-                target_dir = EnvConfig.require_dynamic_inputs_path()
-                target_dir.mkdir(parents=True, exist_ok=True)
-
-                mgr.ensure_connected_and_ready(auto_launch=True)
-                connected = True
 
                 if key in ("all", "batch", "lote", "todos"):
+                    gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
+                    query_dir, _ = EnvConfig.resolve_sap_query_target()
+                    gd20_dir.mkdir(parents=True, exist_ok=True)
+                    query_dir.mkdir(parents=True, exist_ok=True)
+                    mgr.ensure_connected_and_ready(auto_launch=True)
+                    connected = True
                     out_files = execute_download_all_sap(
                         session_manager=mgr,
-                        target_dir=target_dir,
+                        target_dir=None,
                         period_gd20=p_eff_low,
                         period_high_gd20=None if manual_period else p_high_cfg,
                         year_gd20=y_eff_low,
@@ -1002,6 +1061,8 @@ class BotBridge:
                     return
 
                 if key == "gd20":
+                    target_dir, resolved_name = EnvConfig.resolve_sap_gd20_target()
+                    target_dir.mkdir(parents=True, exist_ok=True)
                     cfg = CONFIG_GD20.to_download_config(
                         target_dir=target_dir,
                         period_override=p_eff_low,
@@ -1009,16 +1070,26 @@ class BotBridge:
                         year_override=y_eff_low,
                         year_high_override=None if manual_year else y_high_cfg,
                     )
+                    cfg.export_filename = resolved_name
                 elif key in ("zbcs", "query"):
+                    target_dir, resolved_name = EnvConfig.resolve_sap_query_target()
+                    target_dir.mkdir(parents=True, exist_ok=True)
                     cfg = CONFIG_QUERY.to_download_config(
                         target_dir=target_dir,
                         date_from_override=manual_desde,
                         date_to_override=q_to_preview,
                     )
+                    cfg.export_filename = resolved_name
                 elif key == "cartera":
+                    target_dir = EnvConfig.require_cartera_path()
                     cfg = CONFIG_CARTERA.to_download_config(target_dir=target_dir)
                 else:
+                    target_dir = EnvConfig.resolve_sap_gd20_target()[0]
+                    target_dir.mkdir(parents=True, exist_ok=True)
                     cfg = SapDownloadConfig(transaction=params.get("tcode", task_id), target_dir=target_dir)
+
+                mgr.ensure_connected_and_ready(auto_launch=True)
+                connected = True
 
                 if p := params.get("periodo"):
                     p_str = str(p).strip()
@@ -1304,25 +1375,46 @@ class BotBridge:
             "detail": str(sql_res.get("message") or ""),
         })
 
-        # 4. Segmentación e integridad de las 3 rutas independientes (Fijos, Dinámicos, Entrega de Reportes)
+        # 4. Segmentación e integridad de rutas separadas por archivo (.env)
+        from itacamba_reportes.core.io.reader import find_matching_excel_files
+        from itacamba_reportes.core.settings import SEPARATED_ROUTE_KEYS, is_excel_filepath
+
         resolved_paths = self._resolve_storage_paths()
-        route_specs = (
-            ("PATH_INSUMOS_FIJOS", "Insumos Fijos (fijos/)", ("REFERENCIAS", "PROYECCION"), False),
-            ("PATH_INSUMOS_DINAMICOS", "Insumos Dinámicos (dinamicos/)", ("CARTERA", "GD20", "QUERY"), True),
-            ("PATH_REPORTES_SALIDA", "Entrega de Reportes (reports/)", (), True),
+        route_entries = (
+            ("PATH_IN_REFERENCIAS", "PATH_INSUMOS_FIJOS", "Entrada REFERENCIAS", ("REFERENCIAS.xlsx", "*REFERENCIAS*.xlsx"), "in", False, False, "REFERENCIAS.xlsx"),
+            ("PATH_IN_PROYECCION", "PATH_INSUMOS_FIJOS", "Entrada PROYECCIÓN", ("PROYECCION-SEMANAL.xlsx", "*PROYECCION*SEMANAL*.xlsx"), "in", False, False, "PROYECCION-SEMANAL.xlsx"),
+            ("PATH_IN_CARTERA", "PATH_INSUMOS_DINAMICOS", "Entrada CARTERA", ("CARTERA*.xlsx",), "in", True, False, "CARTERA.xlsx"),
+            ("PATH_IN_GD20", "PATH_INSUMOS_DINAMICOS", "Descarga/Entrada GD20", ("GD20*.xlsx",), "sap", True, True, "GD20.xlsx"),
+            ("PATH_IN_QUERY", "PATH_INSUMOS_DINAMICOS", "Descarga/Entrada QUERY", ("QUERY*.xlsx",), "sap", True, True, "QUERY.xlsx"),
+            ("PATH_HISTORIAL_VENTAS", "PATH_INSUMOS_FIJOS", "Histórico HISTORIAL VENTAS", ("HISTORIAL VENTAS.xlsx", "*HISTORIAL*VENTAS*.xlsx"), "hist", True, True, "HISTORIAL VENTAS.xlsx"),
+            ("PATH_OUT_VENTAS", "PATH_REPORTES_SALIDA", "Salida VENTAS.xlsx", (), "out", False, True, "VENTAS.xlsx"),
+            ("PATH_OUT_DESPACHO_MES", "PATH_REPORTES_SALIDA", "Salida DESPACHO_MES.xlsx", (), "out", False, True, "DESPACHO_MES.xlsx"),
         )
 
-        unsegmented_keys = [
-            env_key for env_key, _lbl, _pats, _rw in route_specs if not (os.getenv(env_key) or "").strip()
+        missing_primary = [k for k in SEPARATED_ROUTE_KEYS if not (resolved_paths.get(k) or "").strip()]
+        unresolved_keys = [
+            p_key
+            for p_key, fb_key, *_rest in route_entries
+            if not (resolved_paths.get(p_key) or "").strip() and not (resolved_paths.get(fb_key) or "").strip()
         ]
-        if unsegmented_keys:
+        if unresolved_keys:
             checks.append({
                 "id": "routes_segmentation",
                 "label": "Segmentación de rutas (.env)",
                 "status": "error",
                 "detail": (
-                    f"Faltan rutas obligatorias en .env: {', '.join(unsegmented_keys)}. "
-                    "Define PATH_INSUMOS_FIJOS, PATH_INSUMOS_DINAMICOS y PATH_REPORTES_SALIDA en Configuración (.env) (no se usan rutas fijas)."
+                    f"Faltan rutas obligatorias en .env: {', '.join(unresolved_keys)}. "
+                    "Define cada ruta en Configuración (.env) (no se usan rutas fijas)."
+                ),
+            })
+        elif missing_primary:
+            checks.append({
+                "id": "routes_segmentation",
+                "label": "Segmentación de rutas (.env)",
+                "status": "warn",
+                "detail": (
+                    f"Usando respaldo de carpetas generales para {', '.join(missing_primary)}. "
+                    "Recomendado: configurar las 8 variables PATH_IN_* / PATH_HISTORIAL_VENTAS / PATH_OUT_* por separado."
                 ),
             })
         else:
@@ -1330,40 +1422,58 @@ class BotBridge:
                 "id": "routes_segmentation",
                 "label": "Segmentación de rutas (.env)",
                 "status": "ok",
-                "detail": "Las 3 rutas (Fijos, Dinámicos y Entrega de Reportes) están segmentadas explícitamente en .env.",
+                "detail": "Las 8 rutas separadas por archivo están definidas explícitamente en .env.",
             })
 
-        resolved_norms: dict[str, list[str]] = {}
-        for env_key, _lbl, _pats, _rw in route_specs:
-            val = resolved_paths.get(env_key, "").strip()
-            if val:
-                norm = str(Path(val).resolve()).lower()
-                resolved_norms.setdefault(norm, []).append(env_key)
-        collisions = [keys for keys in resolved_norms.values() if len(keys) > 1]
+        # Verificar colisiones entre archivo de salida/histórico/entrada y entre carpetas generales
+        target_norms: dict[str, list[str]] = {}
+        for p_key, fb_key, _lbl, _pats, role, _warn_miss, _rw, def_name in route_entries:
+            val = (resolved_paths.get(p_key) or resolved_paths.get(fb_key) or "").strip()
+            if not val:
+                continue
+            p_val = Path(val)
+            eff_file = p_val if is_excel_filepath(p_val) else (p_val / def_name)
+            try:
+                norm_target = str(eff_file.resolve()).lower()
+            except Exception:
+                norm_target = str(eff_file).lower()
+            target_norms.setdefault(norm_target, []).append(p_key)
+
+        collisions = [keys for keys in target_norms.values() if len(keys) > 1]
+        legacy_norms: dict[str, list[str]] = {}
+        if missing_primary:
+            for lk in ("PATH_INSUMOS_FIJOS", "PATH_INSUMOS_DINAMICOS", "PATH_REPORTES_SALIDA"):
+                lv = (resolved_paths.get(lk) or "").strip()
+                if lv:
+                    legacy_norms.setdefault(str(Path(lv).resolve()).lower(), []).append(lk)
+            collisions.extend(keys for keys in legacy_norms.values() if len(keys) > 1)
+
         if collisions:
             collided_str = "; ".join(" y ".join(grp) for grp in collisions)
             checks.append({
                 "id": "routes_collision",
-                "label": "Separación de carpetas",
+                "label": "Separación de rutas",
                 "status": "error",
-                "detail": f"Colisión detectada ({collided_str}) apuntando al mismo directorio. Deben ser 3 carpetas independientes.",
+                "detail": f"Colisión detectada ({collided_str}) apuntando al mismo destino.",
             })
 
         routes_summary: list[dict[str, Any]] = []
-        for env_key, key_lbl, required_patterns, requires_write in route_specs:
-            folder_val = resolved_paths.get(env_key, "").strip()
-            origin = "segmentada (.env)" if folder_val else "no configurada"
-            is_segmented = bool(folder_val)
+        for p_key, fb_key, key_lbl, expected_patterns, role, missing_is_warn, requires_write, def_name in route_entries:
+            primary_val = (resolved_paths.get(p_key) or "").strip()
+            fallback_val = (resolved_paths.get(fb_key) or "").strip()
+            active_val = primary_val or fallback_val
+            origin = "separada (.env)" if primary_val else (f"respaldo ({fb_key})" if fallback_val else "no configurada")
+            is_segmented = bool(primary_val)
 
-            if not folder_val:
+            if not active_val:
                 msg = "Ruta no definida en .env."
-                checks.append({"id": f"path_{key_lbl}", "label": key_lbl, "status": "error", "detail": msg})
+                checks.append({"id": f"path_{p_key}", "label": key_lbl, "status": "error", "detail": msg})
                 routes_summary.append({
-                    "key": env_key,
+                    "key": p_key,
                     "label": key_lbl,
                     "path": "",
                     "origin": origin,
-                    "segmented": is_segmented,
+                    "segmented": False,
                     "exists": False,
                     "writable": False if requires_write else None,
                     "xlsx_count": 0,
@@ -1372,14 +1482,17 @@ class BotBridge:
                 })
                 continue
 
-            p_dir = Path(folder_val)
+            cfg_path = Path(active_val)
+            is_file_mode = is_excel_filepath(cfg_path)
+            p_dir = cfg_path.parent if is_file_mode else cfg_path
+
             if not p_dir.exists():
                 msg = f"[{origin}] La carpeta no existe: {p_dir}"
-                checks.append({"id": f"path_{key_lbl}", "label": key_lbl, "status": "error", "detail": msg})
+                checks.append({"id": f"path_{p_key}", "label": key_lbl, "status": "error", "detail": msg})
                 routes_summary.append({
-                    "key": env_key,
+                    "key": p_key,
                     "label": key_lbl,
-                    "path": str(p_dir),
+                    "path": str(cfg_path),
                     "origin": origin,
                     "segmented": is_segmented,
                     "exists": False,
@@ -1408,11 +1521,11 @@ class BotBridge:
 
             if not writable_ok:
                 msg = f"[{origin}] Sin permiso de escritura en {p_dir}: {write_err}"
-                checks.append({"id": f"path_{key_lbl}", "label": key_lbl, "status": "error", "detail": msg})
+                checks.append({"id": f"path_{p_key}", "label": key_lbl, "status": "error", "detail": msg})
                 routes_summary.append({
-                    "key": env_key,
+                    "key": p_key,
                     "label": key_lbl,
-                    "path": str(p_dir),
+                    "path": str(cfg_path),
                     "origin": origin,
                     "segmented": is_segmented,
                     "exists": True,
@@ -1423,33 +1536,42 @@ class BotBridge:
                 })
                 continue
 
-            from itacamba_reportes.core.io.reader import is_excel_file
+            matched_files: list[Path] = []
+            if is_file_mode:
+                if cfg_path.is_file():
+                    matched_files = [cfg_path]
+                else:
+                    matched_files = find_matching_excel_files(p_dir, cfg_path.name, recursive=False)
+            elif expected_patterns:
+                for pat in expected_patterns:
+                    matched_files.extend(find_matching_excel_files(p_dir, pat, recursive=False))
+            else:
+                out_cand = p_dir / def_name
+                if out_cand.is_file():
+                    matched_files = [out_cand]
 
-            xlsx_names = [f.name.upper() for f in p_dir.iterdir() if is_excel_file(f)]
-            missing_files = [pat for pat in required_patterns if not any(n.startswith(pat) for n in xlsx_names)]
-            if missing_files:
-                status_lvl = "warn" if env_key == "PATH_INSUMOS_DINAMICOS" else "error"
-                msg = (
-                    f"[{origin}] {p_dir} ({len(xlsx_names)} Excel). "
-                    f"Faltan: {', '.join(missing_files)} (se actualizarán al descargar)."
-                )
+            if expected_patterns and not matched_files:
+                status_lvl = "warn" if missing_is_warn else "error"
+                extra_hint = " (se actualizará al descargar/cerrar mes)" if missing_is_warn else ""
+                msg = f"[{origin}] No encontrado en {cfg_path}{extra_hint}."
             elif requires_write:
                 status_lvl = "ok"
-                msg = f"[{origin}] {p_dir} (escritura OK, {len(xlsx_names)} Excel listos)."
+                state_lbl = f"{len(matched_files)} archivo(s) en disco" if matched_files else "listo para generar"
+                msg = f"[{origin}] {cfg_path} (escritura OK, {state_lbl})."
             else:
                 status_lvl = "ok"
-                msg = f"[{origin}] {p_dir} ({len(xlsx_names)} Excel listos)."
+                msg = f"[{origin}] {matched_files[0].name} listo en {p_dir}."
 
-            checks.append({"id": f"path_{key_lbl}", "label": key_lbl, "status": status_lvl, "detail": msg})
+            checks.append({"id": f"path_{p_key}", "label": key_lbl, "status": status_lvl, "detail": msg})
             routes_summary.append({
-                "key": env_key,
+                "key": p_key,
                 "label": key_lbl,
-                "path": str(p_dir),
+                "path": str(cfg_path),
                 "origin": origin,
                 "segmented": is_segmented,
                 "exists": True,
                 "writable": True if requires_write else None,
-                "xlsx_count": len(xlsx_names),
+                "xlsx_count": len(matched_files),
                 "status": status_lvl,
                 "detail": msg,
             })
@@ -1913,33 +2035,65 @@ class BotBridge:
             return {"status": "error", "message": f"Error guardando mapeo: {exc}"}
 
     def open_folder(self, path_key: str) -> dict[str, Any]:
+        from itacamba_reportes.core.settings import is_excel_filepath
+
         paths = self._resolve_storage_paths()
-        folder = (paths.get(path_key) or os.getenv(path_key) or "").strip()
-        if not folder:
+        raw_val = (paths.get(path_key) or os.getenv(path_key) or "").strip()
+        if not raw_val:
             return {"status": "error", "message": f"La variable {path_key} no está configurada en .env."}
-        if not Path(folder).exists():
+        target = Path(raw_val)
+        folder = target.parent if is_excel_filepath(target) else target
+        if not folder.exists():
             return {"status": "error", "message": f"La carpeta configurada en {path_key} no existe en disco: {folder}"}
         try:
-            os.startfile(folder)
-            return {"status": "ok", "folder": folder}
+            os.startfile(str(folder))
+            return {"status": "ok", "folder": str(folder)}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
     def open_file_excel(self, file_name: str) -> dict[str, Any]:
-        raw_rep = (self._resolve_storage_paths().get("PATH_REPORTES_SALIDA") or "").strip()
-        if not raw_rep:
-            return {"status": "error", "message": "La variable PATH_REPORTES_SALIDA no está configurada en .env."}
-        reportes_path = Path(raw_rep)
-        target = reportes_path / file_name
+        from itacamba_reportes.core.settings import is_excel_filepath
 
-        if not target.exists():
-            # Buscar por coincidencia parcial (ej: VENTAS_BI*.xlsx)
-            matches = list(reportes_path.glob(f"*{file_name.replace('.xlsx', '')}*.xlsx"))
+        paths = self._resolve_storage_paths()
+        search_roots: list[Path] = []
+        for key in (
+            "PATH_OUT_VENTAS",
+            "PATH_OUT_DESPACHO_MES",
+            "PATH_HISTORIAL_VENTAS",
+            "PATH_REPORTES_SALIDA",
+            "PATH_INSUMOS_FIJOS",
+        ):
+            raw = (paths.get(key) or "").strip()
+            if not raw:
+                continue
+            p = Path(raw)
+            if is_excel_filepath(p) and (p.name.lower() == file_name.lower() or p.stem.lower() in file_name.lower()):
+                if p.exists():
+                    try:
+                        os.startfile(str(p))
+                        return {"status": "ok", "path": str(p)}
+                    except Exception as exc:
+                        return {"status": "error", "message": str(exc)}
+            root_dir = p.parent if is_excel_filepath(p) else p
+            if root_dir.exists() and root_dir not in search_roots:
+                search_roots.append(root_dir)
+
+        if not search_roots:
+            return {"status": "error", "message": "No hay rutas de salida configuradas en .env (PATH_OUT_VENTAS / PATH_OUT_DESPACHO_MES / PATH_HISTORIAL_VENTAS)."}
+
+        target: Path | None = None
+        for root_dir in search_roots:
+            cand = root_dir / file_name
+            if cand.exists():
+                target = cand
+                break
+            matches = list(root_dir.glob(f"*{file_name.replace('.xlsx', '')}*.xlsx"))
             if matches:
                 target = matches[0]
+                break
 
-        if not target.exists():
-            return {"status": "not_found", "message": f"El archivo {file_name} no existe en {reportes_path}"}
+        if target is None or not target.exists():
+            return {"status": "not_found", "message": f"El archivo {file_name} no existe en las rutas configuradas."}
 
         try:
             os.startfile(str(target))
@@ -1955,15 +2109,24 @@ class BotBridge:
         if not folder_str:
             return results
 
-        folder = Path(folder_str)
-        if not folder.exists():
-            return results
+        from itacamba_reportes.core.io.reader import find_matching_excel_files, is_excel_file, list_excel_sheets
+        from itacamba_reportes.core.settings import is_excel_filepath
 
-        from itacamba_reportes.core.io.reader import EXCEL_EXTENSIONS, is_excel_file, list_excel_sheets
-
+        target = Path(folder_str)
         try:
-            seen_entries: list[Path] = [e for e in folder.iterdir() if is_excel_file(e)]
-            seen_entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            if is_excel_filepath(target):
+                if target.is_file():
+                    seen_entries = [target]
+                elif target.parent.exists():
+                    seen_entries = find_matching_excel_files(target.parent, target.name, recursive=False)[:1]
+                else:
+                    return results
+            else:
+                if not target.exists():
+                    return results
+                seen_entries = [e for e in target.iterdir() if is_excel_file(e)]
+                seen_entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
             for entry in seen_entries:
                 size_kb = entry.stat().st_size / 1024
                 size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
@@ -2039,20 +2202,50 @@ class BotBridge:
         existing_keys = {item["clave"].upper() for item in result}
         default_route_vars = (
             (
-                "PATH_INSUMOS_FIJOS",
-                "Ruta de archivos fijos (REFERENCIAS.xlsx, PROYECCION-SEMANAL.xlsx)",
+                "PATH_IN_REFERENCIAS",
+                "Ruta de entrada para REFERENCIAS (carpeta o archivo REFERENCIAS.xlsx)",
                 "rutas",
                 False,
             ),
             (
-                "PATH_INSUMOS_DINAMICOS",
-                "Ruta de insumos dinámicos (descargas SAP GD20/QUERY y CARTERA.xlsx)",
+                "PATH_IN_PROYECCION",
+                "Ruta de entrada para PROYECCIÓN SEMANAL (carpeta o archivo PROYECCION-SEMANAL.xlsx)",
                 "rutas",
                 False,
             ),
             (
-                "PATH_REPORTES_SALIDA",
-                "Ruta de entrega de reportes BI generados (VENTAS_BI, DESPACHO_BI, HISTORIAL)",
+                "PATH_IN_CARTERA",
+                "Ruta de entrada para CARTERA DE CLIENTES (carpeta o archivo CARTERA.xlsx/.xls)",
+                "rutas",
+                False,
+            ),
+            (
+                "PATH_IN_GD20",
+                "Ruta de descarga SAP y lectura de GD20 (carpeta o archivo GD20.xlsx)",
+                "rutas",
+                False,
+            ),
+            (
+                "PATH_IN_QUERY",
+                "Ruta de descarga SAP y lectura de QUERY ZVCSD381 (carpeta o archivo QUERY.xlsx)",
+                "rutas",
+                False,
+            ),
+            (
+                "PATH_HISTORIAL_VENTAS",
+                "Ruta fija de HISTORIAL VENTAS.xlsx (carga inicial + actualización al cambio de mes)",
+                "rutas",
+                False,
+            ),
+            (
+                "PATH_OUT_VENTAS",
+                "Ruta de salida mensual para VENTAS.xlsx (hojas VENTAS BI y DESPACHOS BI)",
+                "rutas",
+                False,
+            ),
+            (
+                "PATH_OUT_DESPACHO_MES",
+                "Ruta de salida mensual para DESPACHO_MES.xlsx",
                 "rutas",
                 False,
             ),
