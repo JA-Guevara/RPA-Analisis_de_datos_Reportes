@@ -1,13 +1,43 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
-from logging.handlers import RotatingFileHandler
+from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 from pathlib import Path
 
 from itacamba_reportes.core.settings import EnvConfig
 
 _configured = False
+
+
+def _daily_log_namer(default_name: str) -> str:
+    path = Path(default_name)
+    parts = path.name.split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 10:
+        return str(path.with_name(f"ejecucion_{parts[-1]}.log"))
+    return default_name
+
+
+def _close_owned_handlers(logger_obj: logging.Logger) -> None:
+    for h in list(logger_obj.handlers):
+        logger_obj.removeHandler(h)
+        if isinstance(h, logging.FileHandler):
+            try:
+                h.close()
+            except Exception:
+                pass
+
+
+def reconfigure_logging(log_dir: Path | None = None, level: int = logging.INFO) -> logging.Logger:
+    global _configured
+    if log_dir is not None:
+        EnvConfig.LOG_PATH = Path(log_dir)
+    _close_owned_handlers(logging.getLogger("itacamba_reportes"))
+    _close_owned_handlers(logging.getLogger("alembic"))
+    _close_owned_handlers(logging.getLogger())
+    _configured = False
+    return setup_logging(level=level)
 
 
 def setup_logging(level: int = logging.INFO) -> logging.Logger:
@@ -37,35 +67,39 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
     console_handler.setLevel(level)
     handlers.append(console_handler)
 
-    # Handler 2: Archivo rotativo itacamba_reportes.log
+    # Handler 2 y 3: Archivo rotativo por tamaño + rotación diaria automática a medianoche
     file_handlers: list[logging.Handler] = []
-    try:
-        main_log_file = log_dir / "itacamba_reportes.log"
-        file_handler = RotatingFileHandler(
-            str(main_log_file),
-            maxBytes=10 * 1024 * 1024,
-            backupCount=5,
-            encoding="utf-8",
-        )
-        file_handler.setFormatter(formatter)
-        file_handler.setLevel(level)
-        handlers.append(file_handler)
-        file_handlers.append(file_handler)
+    if not os.environ.get("ITACAMBA_DISABLE_FILE_LOGS"):
+        try:
+            main_log_file = log_dir / "itacamba_reportes.log"
+            file_handler = RotatingFileHandler(
+                str(main_log_file),
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            file_handler.setLevel(level)
+            handlers.append(file_handler)
+            file_handlers.append(file_handler)
 
-        # Handler 3: Archivo fechado diario ejecucion_YYYY-MM-DD.log
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        daily_log_file = log_dir / f"ejecucion_{today_str}.log"
-        daily_handler = logging.FileHandler(
-            str(daily_log_file),
-            mode="a",
-            encoding="utf-8",
-        )
-        daily_handler.setFormatter(formatter)
-        daily_handler.setLevel(level)
-        handlers.append(daily_handler)
-        file_handlers.append(daily_handler)
-    except Exception as exc:
-        print(f"[AVISO] No se pudieron inicializar archivos de log en {log_dir}: {exc}")
+            daily_base_file = log_dir / f"ejecucion_{datetime.now().strftime('%Y-%m-%d')}.log"
+            daily_handler = TimedRotatingFileHandler(
+                str(log_dir / "ejecucion.log"),
+                when="midnight",
+                interval=1,
+                backupCount=30,
+                encoding="utf-8",
+            )
+            daily_handler.suffix = "%Y-%m-%d"
+            daily_handler.namer = _daily_log_namer
+            daily_handler.setFormatter(formatter)
+            daily_handler.setLevel(level)
+            handlers.append(daily_handler)
+            file_handlers.append(daily_handler)
+            _ = daily_base_file
+        except Exception as exc:
+            print(f"[AVISO] No se pudieron inicializar archivos de log en {log_dir}: {exc}")
 
     # Configurar app logger
     app_logger.setLevel(level)

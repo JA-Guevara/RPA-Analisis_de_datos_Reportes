@@ -53,6 +53,8 @@ class BotBridge:
 
     def __init__(self) -> None:
         self._log_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._execution_lock = threading.Lock()
+        self._sap_op_lock = threading.Lock()
         self._is_running = False
         self._sap_download_running = False
         self._sap_download_seq = 0
@@ -187,50 +189,52 @@ class BotBridge:
     def start_pipeline(self, params_json: str) -> dict[str, Any]:
         # Inicia el pipeline paso a paso en Python de forma real.
         # Si la conexión a SQL falla o un insumo falta, se detiene y reporta el error exacto.
-        if self._is_running:
-            return {"status": "busy", "message": "Ya hay una ejecución en curso"}
-
         try:
             params = json.loads(params_json) if isinstance(params_json, str) else params_json
         except Exception as exc:
             return {"status": "error", "message": f"Parámetros inválidos: {exc}"}
 
-        self._stop_requested = False
-        self._is_running = True
-        self._execution_state = {
-            "is_running": True,
-            "current_step": 1,
-            "step_statuses": {1: "running", 2: "pending", 3: "pending", 4: "pending", 5: "pending", 6: "pending"},
-            "step_times": {1: "-", 2: "-", 3: "-", 4: "-", 5: "-", 6: "-"},
-            "has_error": False,
-            "error_message": None,
-            "finished": False,
-            "modo": params.get("modo", "diaria"),
-        }
+        with self._execution_lock:
+            if self._is_running:
+                return {"status": "busy", "message": "Ya hay una ejecución en curso"}
+            if params.get("descargarSap") and (self._sap_download_running or self._sap_op_lock.locked()):
+                return {"status": "busy", "message": "Ya hay una descarga SAP en curso; espera a que finalice."}
 
-        self._log_queue.put({
-            "id": str(time.time()),
-            "hora": datetime.now().strftime("%H:%M:%S"),
-            "tipo": "info",
-            "mensaje": f"=== INICIANDO EJECUCIÓN REAL: Modo {params.get('modo', 'diaria').upper()} ===",
-            "logger": "itacamba_reportes",
-        })
+            self._stop_requested = False
+            self._is_running = True
+            self._execution_state = {
+                "is_running": True,
+                "current_step": 1,
+                "step_statuses": {1: "running", 2: "pending", 3: "pending", 4: "pending", 5: "pending", 6: "pending"},
+                "step_times": {1: "-", 2: "-", 3: "-", 4: "-", 5: "-", 6: "-"},
+                "has_error": False,
+                "error_message": None,
+                "finished": False,
+                "modo": params.get("modo", "diaria"),
+            }
 
-        self._execution_thread = threading.Thread(
-            target=self._run_pipeline_worker,
-            args=(params,),
-            daemon=True,
-            name="RealPipelineWorker",
-        )
-        self._execution_thread.start()
+            self._log_queue.put({
+                "id": str(time.time()),
+                "hora": datetime.now().strftime("%H:%M:%S"),
+                "tipo": "info",
+                "mensaje": f"=== INICIANDO EJECUCIÓN REAL: Modo {params.get('modo', 'diaria').upper()} ===",
+                "logger": "itacamba_reportes",
+            })
+
+            self._execution_thread = threading.Thread(
+                target=self._run_pipeline_worker,
+                args=(params,),
+                daemon=True,
+                name="RealPipelineWorker",
+            )
+            self._execution_thread.start()
         return {"status": "started", "message": "Pipeline iniciado en segundo plano"}
 
     def _run_pipeline_worker(self, params: dict[str, Any]) -> None:
-        # Trabajador que ejecuta secuencialmente las 6 etapas reales del bot.
-        from itacamba_reportes.core.audit.period_control import reset_pending_historial_export
+        # Trabajador que ejecuta secuencialmente las 6 etapas reales vía orquestador único.
+        from itacamba_reportes.core.orchestrator import run_elt_cycle
         from itacamba_reportes.core.settings import EnvConfig
 
-        reset_pending_historial_export()
         if ENV_FILE_PATH.exists():
             EnvConfig.sync_from_env_file(ENV_FILE_PATH)
         else:
@@ -269,56 +273,55 @@ class BotBridge:
             )),
         ]
 
+        def _on_start(step_num: int, _step_name: str) -> None:
+            self._execution_state["current_step"] = step_num
+            self._execution_state["step_statuses"][step_num] = "running"
+
+        def _on_success(step_num: int, _step_name: str, elapsed: float) -> None:
+            self._execution_state["step_statuses"][step_num] = "success"
+            self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
+
+        def _on_cancelled(step_num: int, _step_name: str) -> None:
+            self._execution_state["has_error"] = True
+            self._execution_state["error_message"] = "Ejecución cancelada por el usuario"
+            self._execution_state["step_statuses"][step_num] = "pending"
+
+        def _on_error(step_num: int, step_name: str, elapsed: float, exc: Exception) -> None:
+            self._execution_state["step_statuses"][step_num] = "error"
+            self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
+            self._execution_state["has_error"] = True
+            self._execution_state["error_message"] = f"Error en Paso {step_num} ({step_name}): {exc}"
+            try:
+                from itacamba_reportes.core.notifications import notify_error_alert_from_env
+                notify_error_alert_from_env(
+                    stage=f"Paso {step_num}: {step_name}",
+                    error_message=str(exc),
+                    profile_name=str(params.get("configuracionId") or params.get("modo") or ""),
+                    extra={
+                        "Modo": modo,
+                        "Fecha Desde": fecha_desde or "N/D",
+                        "Corte": corte_fecha or "N/D",
+                    },
+                )
+            except Exception as mail_exc:
+                logger.warning("No se pudo despachar alerta de error por Webhook: %s", mail_exc)
+
         try:
-            for step_num, step_name, step_fn in steps:
-                if self._stop_requested:
-                    logger.warning("Ejecución cancelada por el usuario antes de iniciar el paso %d", step_num)
-                    self._execution_state["has_error"] = True
-                    self._execution_state["error_message"] = "Ejecución cancelada por el usuario"
-                    self._execution_state["step_statuses"][step_num] = "pending"
-                    break
-
-                self._execution_state["current_step"] = step_num
-                self._execution_state["step_statuses"][step_num] = "running"
-                logger.info("--> Iniciando Paso %d: %s...", step_num, step_name)
-
-                t_start = time.perf_counter()
-                try:
-                    step_fn()
-                    elapsed = time.perf_counter() - t_start
-                    self._execution_state["step_statuses"][step_num] = "success"
-                    self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
-                    logger.info("✓ Paso %d [%s] completado con éxito en %.2fs", step_num, step_name, elapsed)
-                except Exception as exc:
-                    elapsed = time.perf_counter() - t_start
-                    self._execution_state["step_statuses"][step_num] = "error"
-                    self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
-                    self._execution_state["has_error"] = True
-                    self._execution_state["error_message"] = f"Error en Paso {step_num} ({step_name}): {exc}"
-                    logger.error("✕ FALLO CRÍTICO EN PASO %d (%s): %s", step_num, step_name, exc, exc_info=True)
-                    try:
-                        from itacamba_reportes.core.notifications import notify_error_alert_from_env
-                        notify_error_alert_from_env(
-                            stage=f"Paso {step_num}: {step_name}",
-                            error_message=str(exc),
-                            profile_name=str(params.get("configuracionId") or params.get("modo") or ""),
-                            extra={
-                                "Modo": modo,
-                                "Fecha Desde": fecha_desde or "N/D",
-                                "Corte": corte_fecha or "N/D",
-                            },
-                        )
-                    except Exception as mail_exc:
-                        logger.warning("No se pudo despachar alerta de error por Webhook: %s", mail_exc)
-                    # Detener el flujo inmediatamente: no avanzar a los siguientes pasos falsamente
-                    break
-
-            if not self._execution_state["has_error"]:
+            completed = run_elt_cycle(
+                steps,
+                should_stop=lambda: self._stop_requested,
+                on_step_start=_on_start,
+                on_step_success=_on_success,
+                on_step_error=_on_error,
+                on_cancelled=_on_cancelled,
+            )
+            if completed and not self._execution_state["has_error"]:
                 self._execution_state["finished"] = True
                 logger.info("=== PIPELINE COMPLETADO EXITOSAMENTE CON TODOS LOS REPORTES ===")
         finally:
-            self._is_running = False
-            self._execution_state["is_running"] = False
+            with self._execution_lock:
+                self._is_running = False
+                self._execution_state["is_running"] = False
 
     # Funciones de ejecución reales
     def _resolve_sap_config_dates(
@@ -374,21 +377,8 @@ class BotBridge:
         return p_low, p_high, date_to_sap
 
     def _step_db_verify(self) -> None:
-        from itacamba_reportes.core.db.connection import get_engine, set_engine
-        from itacamba_reportes.core.db.schema import ensure_schema_current
-        from sqlalchemy import text
-
-        try:
-            eng = get_engine()
-            with eng.connect() as conn:
-                conn.execute(text("SELECT 1"))
-        except Exception as first_exc:
-            logger.warning("Conexión SQL en caché expiró (%s). Reiniciando pool y reintentando...", first_exc)
-            set_engine(None)
-            eng = get_engine()
-            with eng.connect() as conn:
-                conn.execute(text("SELECT 1"))
-        ensure_schema_current()
+        from itacamba_reportes.core.orchestrator import verify_db_connection_and_schema
+        verify_db_connection_and_schema()
 
     def _step_db_and_optional_sap(
         self,
@@ -399,42 +389,21 @@ class BotBridge:
     ) -> None:
         self._step_db_verify()
         if descargar_sap:
-            from itacamba_reportes.sap.actions import execute_download_all_sap
+            from itacamba_reportes.core.orchestrator import download_all_sap_inputs
 
             p_low, p_high, y_low, y_high, date_to_query = self._resolve_sap_config_dates(
                 fecha_desde=fecha_desde,
                 corte_fecha=corte_fecha,
                 profile_id=profile_id,
             )
-            logger.info(
-                "Ejecutando descarga previa automatizada en SAP (GD20 Ejercicio %s..%s, Período %s..%s + Query hasta %s)...",
-                y_low,
-                y_high,
-                p_low,
-                p_high,
-                date_to_query,
-            )
-            from itacamba_reportes.core.settings import EnvConfig
-
             self._resolve_storage_paths()
-            gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
-            query_dir, _ = EnvConfig.resolve_sap_query_target()
-            for label_key, sap_dir in (("PATH_IN_GD20", gd20_dir), ("PATH_IN_QUERY", query_dir)):
-                try:
-                    sap_dir.mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
-                    raise PermissionError(
-                        f"SQL Server respondió bien, pero no se pudo acceder o crear la carpeta de {label_key} ('{sap_dir}') para descargar SAP: {exc}. "
-                        "Verifica en Configuración (.env) que la ruta pertenezca al usuario actual de Windows y que OneDrive esté conectado."
-                    ) from exc
-            execute_download_all_sap(
-                target_dir=None,
-                period_gd20=p_low,
-                period_high_gd20=p_high,
-                year_gd20=y_low,
-                year_high_gd20=y_high,
+            download_all_sap_inputs(
+                p_low=p_low,
+                p_high=p_high,
+                y_low=y_low,
+                y_high=y_high,
                 date_to_query=date_to_query,
-                close_at_end=True,
+                sap_lock=self._sap_op_lock,
             )
 
     def _step_referencias(self) -> None:
@@ -1096,10 +1065,10 @@ class BotBridge:
                 "message": "CARTERA.xlsx no cuenta con script SAP GUI automatizado; llega por correo automático a dinamicos/.",
             }
 
-        if self._sap_download_running:
+        if self._sap_download_running or self._sap_op_lock.locked():
             return {
                 "status": "busy",
-                "message": "Ya hay una descarga SAP en ejecución. Espera a que finalice.",
+                "message": "Ya hay una descarga o proceso SAP en ejecución. Espera a que finalice.",
             }
 
         test = self.test_sap_logon()
@@ -1138,110 +1107,111 @@ class BotBridge:
             from itacamba_reportes.core.settings import EnvConfig
 
             try:
-                self._resolve_storage_paths()
+                with self._sap_op_lock:
+                    self._resolve_storage_paths()
 
-                if key in ("all", "batch", "lote", "todos"):
-                    gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
-                    query_dir, _ = EnvConfig.resolve_sap_query_target()
-                    gd20_dir.mkdir(parents=True, exist_ok=True)
-                    query_dir.mkdir(parents=True, exist_ok=True)
+                    if key in ("all", "batch", "lote", "todos"):
+                        gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
+                        query_dir, _ = EnvConfig.resolve_sap_query_target()
+                        gd20_dir.mkdir(parents=True, exist_ok=True)
+                        query_dir.mkdir(parents=True, exist_ok=True)
+                        mgr.ensure_connected_and_ready(auto_launch=True)
+                        connected = True
+                        out_files = execute_download_all_sap(
+                            session_manager=mgr,
+                            target_dir=None,
+                            period_gd20=p_eff_low,
+                            period_high_gd20=None if manual_period else p_high_cfg,
+                            year_gd20=y_eff_low,
+                            year_high_gd20=None if manual_year else y_high_cfg,
+                            date_from_query=manual_desde,
+                            date_to_query=q_to_preview,
+                            close_at_end=close_at_end,
+                        )
+                        connected = False
+                        logger.info("Descarga en lote SAP finalizada exitosamente: %s", out_files)
+                        names = ", ".join(p.name for p in out_files.values())
+                        self._sap_download_seq += 1
+                        self._sap_download_result = {
+                            "id": self._sap_download_seq,
+                            "task_id": task_id,
+                            "status": "ok",
+                            "message": f"Descarga conjunta SAP completada: {names}",
+                        }
+                        return
+
+                    if key == "gd20":
+                        target_dir, resolved_name = EnvConfig.resolve_sap_gd20_target()
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        cfg = CONFIG_GD20.to_download_config(
+                            target_dir=target_dir,
+                            period_override=p_eff_low,
+                            period_high_override=None if manual_period else p_high_cfg,
+                            year_override=y_eff_low,
+                            year_high_override=None if manual_year else y_high_cfg,
+                        )
+                        cfg.export_filename = resolved_name
+                    elif key in ("zbcs", "query"):
+                        target_dir, resolved_name = EnvConfig.resolve_sap_query_target()
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        cfg = CONFIG_QUERY.to_download_config(
+                            target_dir=target_dir,
+                            date_from_override=manual_desde,
+                            date_to_override=q_to_preview,
+                        )
+                        cfg.export_filename = resolved_name
+                    elif key == "cartera":
+                        target_dir = EnvConfig.require_cartera_path()
+                        cfg = CONFIG_CARTERA.to_download_config(target_dir=target_dir)
+                    else:
+                        target_dir = EnvConfig.resolve_sap_gd20_target()[0]
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        cfg = SapDownloadConfig(transaction=params.get("tcode", task_id), target_dir=target_dir)
+
                     mgr.ensure_connected_and_ready(auto_launch=True)
                     connected = True
-                    out_files = execute_download_all_sap(
-                        session_manager=mgr,
-                        target_dir=None,
-                        period_gd20=p_eff_low,
-                        period_high_gd20=None if manual_period else p_high_cfg,
-                        year_gd20=y_eff_low,
-                        year_high_gd20=None if manual_year else y_high_cfg,
-                        date_from_query=manual_desde,
-                        date_to_query=q_to_preview,
-                        close_at_end=close_at_end,
-                    )
-                    connected = False
-                    logger.info("Descarga en lote SAP finalizada exitosamente: %s", out_files)
-                    names = ", ".join(p.name for p in out_files.values())
+
+                    if p := params.get("periodo"):
+                        p_str = str(p).strip()
+                        if p_str.isdigit() and int(p_str) > 0:
+                            cfg.period_low = p_str
+                            cfg.period_high = p_str
+                    if ej := params.get("ejercicio"):
+                        ej_str = str(ej).strip()
+                        if ej_str.isdigit() and int(ej_str) > 0:
+                            cfg.year_low = ej_str
+                            cfg.year_high = None
+                    if v := params.get("variante"):
+                        if str(v).strip():
+                            cfg.variant = str(v).strip()
+                    if l := params.get("ledger"):
+                        if str(l).strip() and str(l).strip().upper() != "N/A":
+                            cfg.ledger = str(l).strip()
+                    if soc := params.get("sociedad"):
+                        if str(soc).strip():
+                            cfg.sociedad = str(soc).strip()
+                    if lr := params.get("layout_row"):
+                        try:
+                            cfg.layout_row = int(lr)
+                        except Exception:
+                            pass
+                    if ln := (params.get("layout_name") or params.get("layout")):
+                        ln_clean = str(ln).strip()
+                        if ln_clean and not (key in ("zbcs", "query") and ln_clean == (cfg.variant or "")):
+                            cfg.layout_name = ln_clean
+                    if dest := params.get("destino"):
+                        if str(dest).strip():
+                            cfg.export_filename = str(dest).strip()
+
+                    out_file = execute_download_report(mgr, cfg)
+                    logger.info("Descarga web de '%s' finalizada exitosamente: %s", task_id, out_file)
                     self._sap_download_seq += 1
                     self._sap_download_result = {
                         "id": self._sap_download_seq,
                         "task_id": task_id,
                         "status": "ok",
-                        "message": f"Descarga conjunta SAP completada: {names}",
+                        "message": f"Descarga SAP de '{task_id.upper()}' completada: {out_file.name}",
                     }
-                    return
-
-                if key == "gd20":
-                    target_dir, resolved_name = EnvConfig.resolve_sap_gd20_target()
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    cfg = CONFIG_GD20.to_download_config(
-                        target_dir=target_dir,
-                        period_override=p_eff_low,
-                        period_high_override=None if manual_period else p_high_cfg,
-                        year_override=y_eff_low,
-                        year_high_override=None if manual_year else y_high_cfg,
-                    )
-                    cfg.export_filename = resolved_name
-                elif key in ("zbcs", "query"):
-                    target_dir, resolved_name = EnvConfig.resolve_sap_query_target()
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    cfg = CONFIG_QUERY.to_download_config(
-                        target_dir=target_dir,
-                        date_from_override=manual_desde,
-                        date_to_override=q_to_preview,
-                    )
-                    cfg.export_filename = resolved_name
-                elif key == "cartera":
-                    target_dir = EnvConfig.require_cartera_path()
-                    cfg = CONFIG_CARTERA.to_download_config(target_dir=target_dir)
-                else:
-                    target_dir = EnvConfig.resolve_sap_gd20_target()[0]
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    cfg = SapDownloadConfig(transaction=params.get("tcode", task_id), target_dir=target_dir)
-
-                mgr.ensure_connected_and_ready(auto_launch=True)
-                connected = True
-
-                if p := params.get("periodo"):
-                    p_str = str(p).strip()
-                    if p_str.isdigit() and int(p_str) > 0:
-                        cfg.period_low = p_str
-                        cfg.period_high = p_str
-                if ej := params.get("ejercicio"):
-                    ej_str = str(ej).strip()
-                    if ej_str.isdigit() and int(ej_str) > 0:
-                        cfg.year_low = ej_str
-                        cfg.year_high = None
-                if v := params.get("variante"):
-                    if str(v).strip():
-                        cfg.variant = str(v).strip()
-                if l := params.get("ledger"):
-                    if str(l).strip() and str(l).strip().upper() != "N/A":
-                        cfg.ledger = str(l).strip()
-                if soc := params.get("sociedad"):
-                    if str(soc).strip():
-                        cfg.sociedad = str(soc).strip()
-                if lr := params.get("layout_row"):
-                    try:
-                        cfg.layout_row = int(lr)
-                    except Exception:
-                        pass
-                if ln := (params.get("layout_name") or params.get("layout")):
-                    ln_clean = str(ln).strip()
-                    if ln_clean and not (key in ("zbcs", "query") and ln_clean == (cfg.variant or "")):
-                        cfg.layout_name = ln_clean
-                if dest := params.get("destino"):
-                    if str(dest).strip():
-                        cfg.export_filename = str(dest).strip()
-
-                out_file = execute_download_report(mgr, cfg)
-                logger.info("Descarga web de '%s' finalizada exitosamente: %s", task_id, out_file)
-                self._sap_download_seq += 1
-                self._sap_download_result = {
-                    "id": self._sap_download_seq,
-                    "task_id": task_id,
-                    "status": "ok",
-                    "message": f"Descarga SAP de '{task_id.upper()}' completada: {out_file.name}",
-                }
             except Exception as exc:
                 logger.error("Error en descarga SAP desde interfaz web para '%s': %s", task_id, exc)
                 self._sap_download_seq += 1

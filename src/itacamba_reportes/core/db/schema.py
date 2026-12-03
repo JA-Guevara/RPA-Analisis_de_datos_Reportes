@@ -113,21 +113,19 @@ def sync_table_views() -> None:
         ("vw_despacho_bi", "hist_despacho_bi", "int_despacho_bi", disp_cols, ""),
     ]
 
+    has_pairs = {
+        view_name: (insp.has_table(hist_tbl) and insp.has_table(mes_tbl))
+        for view_name, hist_tbl, mes_tbl, _cols, _mes_extra in views
+    }
+
     with eng.begin() as conn:
         for view_name, hist_tbl, mes_tbl, cols, mes_extra_where in views:
-            if not (insp.has_table(hist_tbl) and insp.has_table(mes_tbl)):
+            if not has_pairs[view_name]:
                 continue
             h_list = ", ".join(f"h.[{c}]" for c in cols)
             m_list = ", ".join(f"m.[{c}]" for c in cols)
-            if is_sqlite:
-                conn.execute(text(f"DROP VIEW IF EXISTS [{view_name}]"))
-            else:
-                conn.execute(
-                    text(f"IF OBJECT_ID('{view_name}', 'V') IS NOT NULL DROP VIEW [{view_name}]")
-                )
             mes_where = " WHERE 1=1" + mes_extra_where if mes_extra_where else ""
-            view_sql = (
-                f"CREATE VIEW [{view_name}] AS "
+            select_sql = (
                 f"SELECT {h_list} FROM [{hist_tbl}] h "
                 f"WHERE NOT EXISTS ("
                 f"SELECT 1 FROM [{mes_tbl}] m "
@@ -136,7 +134,15 @@ def sync_table_views() -> None:
                 f"UNION ALL "
                 f"SELECT {m_list} FROM [{mes_tbl}] m{mes_where}"
             )
-            conn.execute(text(view_sql))
+            if is_sqlite:
+                conn.execute(text(f"DROP VIEW IF EXISTS [{view_name}]"))
+                conn.execute(text(f"CREATE VIEW [{view_name}] AS {select_sql}"))
+            else:
+                try:
+                    conn.execute(text(f"CREATE OR ALTER VIEW [{view_name}] AS {select_sql}"))
+                except Exception:
+                    conn.execute(text(f"IF OBJECT_ID('{view_name}', 'V') IS NOT NULL DROP VIEW [{view_name}]"))
+                    conn.execute(text(f"CREATE VIEW [{view_name}] AS {select_sql}"))
 
 
 def ensure_all_tables_exist() -> None:
@@ -158,17 +164,15 @@ def upgrade_db(reset_alembic: bool = False) -> None:
     logger.info("Aplicando migraciones Alembic en %s...", eng.url.database)
     from sqlalchemy import text
     if reset_alembic:
-        try:
-            with eng.begin() as conn:
-                conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
-            logger.info("Tabla alembic_version reiniciada para ejecucion limpia desde cero.")
-        except Exception as exc:
-            logger.warning("No se pudo reiniciar alembic_version: %s", exc)
+        with eng.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        logger.info("Tabla alembic_version reiniciada para ejecucion limpia desde cero.")
 
     try:
         command.upgrade(_alembic_config(), "head")
     except Exception as exc:
-        logger.warning("Alembic upgrade aviso: %s", exc)
+        logger.error("Error crítico aplicando migraciones Alembic: %s", exc)
+        raise
 
     ensure_all_tables_exist()
     logger.info("Base de Datos en la version %s con todas las tablas sincronizadas", head_revision())
@@ -184,7 +188,14 @@ def ensure_schema_current() -> None:
             head,
         )
         upgrade_db()
-    ensure_all_tables_exist()
+        return
+
+    from sqlalchemy import inspect
+    eng = get_engine()
+    insp = inspect(eng)
+    existing = {t.lower() for t in insp.get_table_names()}
+    if any(name.lower() not in existing for name in Base.metadata.tables):
+        ensure_all_tables_exist()
 
 
 def truncate_all_tables(reset_state: bool = True) -> list[str]:

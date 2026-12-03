@@ -23,6 +23,22 @@ from itacamba_reportes.inputs.referencias.models import ChannelRefModel, RouteRe
 
 
 class TestEltPipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from itacamba_reportes.core.logging_config import reconfigure_logging
+        from itacamba_reportes.core.settings import EnvConfig
+
+        cls._orig_log_path = EnvConfig.LOG_PATH
+        cls._test_log_tmp = tempfile.TemporaryDirectory()
+        reconfigure_logging(Path(cls._test_log_tmp.name))
+
+    @classmethod
+    def tearDownClass(cls):
+        from itacamba_reportes.core.logging_config import reconfigure_logging
+
+        reconfigure_logging(cls._orig_log_path)
+        cls._test_log_tmp.cleanup()
+
     def test_audit_hashing(self):
         row1 = {"col_a": "123", "col_b": "ABC"}
         row2 = {"col_a": "123", "col_b": "ABC"}
@@ -1954,6 +1970,7 @@ class TestEltPipeline(unittest.TestCase):
     def test_scd2_multi_line_document_no_collision_and_atomic_tx(self):
         from sqlalchemy import create_engine, text
         import itacamba_reportes.core.db.connection as conn_mod
+        import itacamba_reportes.core.db.schema  # noqa: F401
         from itacamba_reportes.core.db.base import Base
         import itacamba_reportes.outputs.ventas_bi.transform as v_tr
 
@@ -1978,8 +1995,8 @@ class TestEltPipeline(unittest.TestCase):
                 with mem_eng.begin() as conn:
                     conn.execute(text("UPDATE int_gd20 SET cantidad = -12.0 WHERE numero_cuenta = 33111010"))
 
-                # Atomicidad ante fallo de insercion: si falla bulk_insert_df, NO se pierden las filas previas
-                with patch.object(v_tr, "bulk_insert_df", side_effect=RuntimeError("Fallo simulado VPN")):
+                # Atomicidad ante fallo de insercion: si falla _insert_ventas_bi_sql, NO se pierden las filas previas
+                with patch.object(v_tr, "_insert_ventas_bi_sql", side_effect=RuntimeError("Fallo simulado VPN")):
                     with self.assertRaises(RuntimeError):
                         v_tr.upsert_ventas_bi_scd2()
                 with mem_eng.connect() as conn:
@@ -2792,6 +2809,112 @@ class TestEltPipeline(unittest.TestCase):
             self.assertEqual(m_mail.call_count, 1)
             self.assertEqual(m_mail.call_args.kwargs.get("profile_name"), "Worker Burst")
             self.assertFalse(bridge.get_schedule_status()["active"])
+
+    def test_hardening_logs_no_runtime_ddl_cartera_layout_and_unified_orchestrator(self):
+        import logging
+        from logging.handlers import TimedRotatingFileHandler
+        from sqlalchemy import create_engine
+        import itacamba_reportes.core.db.connection as conn_mod
+        import itacamba_reportes.core.db.schema as schema_mod
+        from itacamba_reportes.core.db.base import Base
+        from itacamba_reportes.core.io.reader import FastExcelReader, MissingColumnsError
+        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.inputs.cartera.ingest import CARTERA_SPEC
+        from itacamba_reportes import cli
+
+        # 1. Bitacora usa TimedRotatingFileHandler a medianoche y escribe en LOG_PATH aislado
+        app_logger = logging.getLogger("itacamba_reportes")
+        timed_handlers = [h for h in app_logger.handlers if isinstance(h, TimedRotatingFileHandler)]
+        self.assertEqual(len(timed_handlers), 1)
+        self.assertEqual(timed_handlers[0].when, "MIDNIGHT")
+        self.assertTrue(Path(timed_handlers[0].baseFilename).is_relative_to(Path(self._test_log_tmp.name)))
+
+        # 2. ensure_schema_current no dispara DDL ni upgrade cuando la revision esta al dia, y upgrade_db falla en voz alta
+        mem_eng = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(mem_eng)
+        orig_eng = conn_mod._engine
+        conn_mod.set_engine(mem_eng)
+        try:
+            with patch.object(schema_mod, "head_revision", return_value="0001_baseline"), \
+                 patch.object(schema_mod, "current_revision", return_value="0001_baseline"), \
+                 patch.object(schema_mod, "upgrade_db") as m_upg, \
+                 patch.object(schema_mod, "ensure_all_tables_exist") as m_ens:
+                schema_mod.ensure_schema_current()
+                m_upg.assert_not_called()
+                m_ens.assert_not_called()
+
+            with patch.object(schema_mod.command, "upgrade", side_effect=RuntimeError("migracion rota")):
+                with self.assertRaises(RuntimeError):
+                    schema_mod.upgrade_db(reset_alembic=False)
+        finally:
+            conn_mod.set_engine(orig_eng)
+            mem_eng.dispose()
+
+        # 3. CARTERA falla en voz alta si SAP desplaza columnas Unnamed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shifted_mhtml = root / "CARTERA.xls"
+            spacer = "".join(f"<td>COL_{i}</td>" for i in range(9, 29))
+            vals = "".join(f"<td>V_{i}</td>" for i in range(9, 29))
+            payload = (
+                "MIME-Version: 1.0\r\n"
+                "X-Document-Type: Worksheet\r\n"
+                "Content-Type: multipart/related; boundary=\"NEXTMIME\"\r\n\r\n"
+                "--NEXTMIME\r\n"
+                "Content-Type: text/html; charset=\"UTF-8\"\r\n\r\n"
+                "<html><body><table>"
+                "<tr><td>VCBO</td></tr><tr><td></td></tr><tr><td>Fec</td></tr>"
+                "<tr><td></td></tr><tr><td></td></tr><tr><td></td></tr>"
+                "<tr>"
+                "<td colspan=2>Cliente</td>"
+                "<td>COL_EXTRA_SAP</td>"
+                "<td>Attribute 10</td><td>Poblacion</td><td>Barrio</td><td>Attribute 7</td><td>Attribute 6</td>"
+                "<td colspan=2>Regi\u00f3n</td>"
+                f"{spacer}"
+                "<td colspan=2>Grupo de vendedores</td>"
+                "<td colspan=2>Representante ventas</td>"
+                "</tr>"
+                "<tr>"
+                "<td>4492</td><td>EMPRESA</td><td>EXTRA</td>"
+                "<td>A10</td><td>SCZ</td><td>SN</td><td>A7</td><td>A6</td>"
+                "<td>SC</td><td>Santa Cruz</td>"
+                f"{vals}"
+                "<td>4B2</td><td>EQ</td><td>#</td><td>VEND</td>"
+                "</tr>"
+                "</table></body></html>\r\n"
+                "--NEXTMIME--\r\n"
+            )
+            shifted_mhtml.write_bytes(payload.encode("utf-8"))
+            with self.assertRaises(MissingColumnsError):
+                FastExcelReader(CARTERA_SPEC, root).read_raw()
+
+        # 4. CLI run-all --con-sap delega descarga previa al orquestador unificado
+        with patch.object(cli, "ensure_schema_current"), \
+             patch.object(cli, "verify_db_connection_and_schema") as m_ver, \
+             patch.object(cli, "download_all_sap_inputs") as m_sap, \
+             patch.object(cli, "run_referencias") as m_ref, \
+             patch.object(cli, "run_proyeccion") as m_proy, \
+             patch.object(cli, "run_cartera") as m_cart, \
+             patch.object(cli, "run_query") as m_qry, \
+             patch.object(cli, "run_despacho_bi") as m_dbi, \
+             patch.object(cli, "run_despacho_mes") as m_dmes, \
+             patch.object(cli, "run_gd20") as m_gd20, \
+             patch.object(cli, "run_ventas_bi") as m_vbi, \
+             patch.object(cli, "export_all_reports_parallel") as m_exp:
+            rc = cli.main(["run-all", "--con-sap", "--corte-fecha", "2026-12-03"])
+        self.assertEqual(rc, 0)
+        m_ver.assert_called_once()
+        m_sap.assert_called_once()
+        m_ref.assert_called_once()
+        m_proy.assert_called_once()
+        m_cart.assert_called_once()
+        m_qry.assert_called_once()
+        m_dbi.assert_called_once()
+        m_dmes.assert_called_once()
+        m_gd20.assert_called_once()
+        m_vbi.assert_called_once()
+        m_exp.assert_called_once()
+        _ = EnvConfig
 
 
 if __name__ == "__main__":

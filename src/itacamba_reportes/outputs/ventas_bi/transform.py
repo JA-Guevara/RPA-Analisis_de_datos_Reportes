@@ -3,18 +3,15 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from time import perf_counter
-import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from itacamba_reportes.core.audit.hashing import add_hashes_to_df
 from itacamba_reportes.core.audit.period_control import (
+    infer_dominant_period,
     prepare_period_transition,
     update_open_period_metrics,
 )
-from itacamba_reportes.core.db.bulk import bulk_insert_df
 from itacamba_reportes.core.db.connection import engine, get_engine
-from itacamba_reportes.outputs.ventas_bi.models import SalesBiIntModel
 
 logger = logging.getLogger(__name__)
 
@@ -40,63 +37,85 @@ DERIVED_COLS = (
     "codigo_cliente", "bonificaciones", "centro_distribucion", "zona_entrega", "nombre_destinatario",
 )
 
+BUSINESS_COLS = SOURCE_COLS + DERIVED_COLS
 
-def _infer_df_period(df: pd.DataFrame) -> tuple[int, int] | None:
-    for y_col, m_col in (("anio", "mes"), ("ejercicio", "periodo_contable")):
-        if y_col in df.columns and m_col in df.columns:
-            sub = df[[y_col, m_col]].dropna()
-            if not sub.empty:
-                mode_pair = sub.value_counts().index[0]
-                return int(float(mode_pair[0])), int(float(mode_pair[1]))
+
+def _infer_gd20_period(active_eng: Engine) -> tuple[int, int] | None:
+    period = infer_dominant_period("int_gd20", eng=active_eng)
+    if period is not None:
+        return period
+    with active_eng.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT ejercicio, periodo_contable, COUNT(*) AS cnt "
+                "FROM [int_gd20] "
+                "WHERE ejercicio IS NOT NULL AND periodo_contable IS NOT NULL "
+                "GROUP BY ejercicio, periodo_contable "
+                "ORDER BY cnt DESC, ejercicio DESC, periodo_contable DESC"
+            )
+        ).fetchone()
+    if row and row[0] is not None and row[1] is not None:
+        return int(row[0]), int(row[1])
     return None
+
+
+def _insert_ventas_bi_sql(conn: object, valid_from: datetime) -> None:
+    cols_sql = ", ".join(f"[{c}]" for c in BUSINESS_COLS)
+    conn.execute(  # type: ignore[attr-defined]
+        text(
+            f"INSERT INTO [int_ventas_bi] ("
+            f"{cols_sql}, [version], [is_current], [valid_from], [valid_to], [cd_status]"
+            f") "
+            f"SELECT {cols_sql}, 1, 1, :valid_from, NULL, 'PENDING' "
+            f"FROM [int_gd20]"
+        ),
+        {"valid_from": valid_from},
+    )
 
 
 def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = False) -> int:
     _ = force_rebuild
     t0 = perf_counter()
-    logger.info("Cargando capa mensual volátil en int_ventas_bi (mes en curso)...")
+    logger.info("Cargando capa mensual volátil en int_ventas_bi (SQL directo, mes en curso)...")
     active_eng = engine if isinstance(engine, Engine) else get_engine()
 
     with active_eng.connect() as conn:
-        df_int = pd.read_sql("SELECT * FROM int_gd20", conn)
+        stats = conn.execute(
+            text(
+                "SELECT COUNT(*), "
+                "COALESCE(SUM(volumen_toneladas), 0), "
+                "COALESCE(SUM(ingreso_bruto), 0) "
+                "FROM [int_gd20]"
+            )
+        ).fetchone()
 
-    if df_int.empty:
+    rows = int(stats[0]) if stats and stats[0] else 0
+    if rows == 0:
         logger.warning("int_gd20 esta vacio, nada que cargar en int_ventas_bi")
         return 0
 
-    period = _infer_df_period(df_int)
+    tot_vol = float(stats[1] or 0.0) if stats else 0.0
+    tot_ing = float(stats[2] or 0.0) if stats else 0.0
+
+    period = _infer_gd20_period(active_eng)
     if period is not None:
         prepare_period_transition(period[0], period[1], is_closure=is_closure, eng=active_eng)
 
-    df_int = add_hashes_to_df(df_int, SOURCE_COLS, DERIVED_COLS)
     now = datetime.now().replace(microsecond=0)
-
-    df_int["version"] = 1
-    df_int["is_current"] = True
-    df_int["valid_from"] = now
-    df_int["valid_to"] = None
-    df_int["cd_status"] = "PENDING"
-    df_int["full_row_hash"] = df_int["full_hash"]
-
-    model_cols = [c.name for c in SalesBiIntModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")]
-    valid_cols = [c for c in model_cols if c in df_int.columns]
+    is_sqlite = active_eng.dialect.name == "sqlite"
 
     with active_eng.begin() as conn:
-        rows = bulk_insert_df(
-            SalesBiIntModel,
-            df_int[valid_cols],
-            truncate_first=True,
-            engine=active_eng,
-            conn=conn,
-        )
+        if is_sqlite:
+            conn.execute(text("DELETE FROM [int_ventas_bi]"))
+        else:
+            conn.execute(text("TRUNCATE TABLE [int_ventas_bi]"))
+        _insert_ventas_bi_sql(conn, now)
 
     if period is not None:
         update_open_period_metrics(period[0], period[1], eng=active_eng)
 
-    tot_vol = float(pd.to_numeric(df_int["volumen_toneladas"], errors="coerce").sum()) if "volumen_toneladas" in df_int.columns else 0.0
-    tot_ing = float(pd.to_numeric(df_int["ingreso_bruto"], errors="coerce").sum()) if "ingreso_bruto" in df_int.columns else 0.0
     logger.info(
-        "VENTAS BI mes en curso actualizado: %d filas (reemplazo limpio) | vol_gd20=%.2f t | ingreso_bruto=%.2f en %.2fs",
+        "VENTAS BI mes en curso actualizado: %d filas (SQL directo limpio) | vol_gd20=%.2f t | ingreso_bruto=%.2f en %.2fs",
         rows,
         tot_vol,
         tot_ing,

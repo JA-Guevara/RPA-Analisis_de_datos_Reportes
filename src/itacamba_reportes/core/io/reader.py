@@ -419,6 +419,7 @@ class ExcelSourceSpec:
     dedupe_keys: tuple[str, ...] = field(default_factory=tuple)
     required_columns: tuple[str, ...] = field(default_factory=tuple)
     sheet_aliases: tuple[str, ...] = field(default_factory=tuple)
+    adjacent_column_pairs: tuple[tuple[str, str], ...] = field(default_factory=tuple)
 
 
 def resolve_excel_input(
@@ -503,9 +504,30 @@ class FastExcelReader:
         target_sheet = self._resolve_target_sheet(path)
         logger.info("Leyendo Excel crudo %s (hoja=%s, fila=%d)", path.name, target_sheet, self.spec.header_row)
         df = read_excel_sheet(path, sheet=target_sheet, header_row=self.spec.header_row)
+        raw_cols = [str(c).strip() for c in df.columns]
+
+        if self.spec.adjacent_column_pairs:
+            for anchor, expected_next in self.spec.adjacent_column_pairs:
+                if anchor in raw_cols:
+                    anchor_idx = raw_cols.index(anchor)
+                    if anchor_idx + 1 >= len(raw_cols):
+                        raise MissingColumnsError(
+                            f"El archivo '{path.name}' (hoja '{target_sheet}') no tiene columna adyacente después de '{anchor}'."
+                        )
+                    actual_next = raw_cols[anchor_idx + 1]
+                    if expected_next in raw_cols and actual_next != expected_next:
+                        raise MissingColumnsError(
+                            f"Estructura desplazada en '{path.name}' (hoja '{target_sheet}'): "
+                            f"después de '{anchor}' se esperaba '{expected_next}', pero apareció '{actual_next}'."
+                        )
+                    if actual_next.startswith("Unnamed:") and expected_next.startswith("Unnamed:") and actual_next != expected_next:
+                        raise MissingColumnsError(
+                            f"Estructura desplazada en '{path.name}' (hoja '{target_sheet}'): "
+                            f"después de '{anchor}' se esperaba '{expected_next}', pero apareció '{actual_next}'."
+                        )
 
         if self.spec.column_renames:
-            df.columns = [str(c).strip() for c in df.columns]
+            df.columns = raw_cols
             df = df.rename(columns=dict(self.spec.column_renames))
 
         if self.spec.required_columns:

@@ -54,6 +54,16 @@ CARTERA_SPEC = ExcelSourceSpec(
         "equipo",
         "region_nombre",
     ),
+    adjacent_column_pairs=(
+        ("Cliente", "Unnamed: 1"),
+        ("Región", "Unnamed: 8"),
+        ("Sector", "Unnamed: 22"),
+        ("Canal Distribución", "Unnamed: 24"),
+        ("Grupo de vendedores", "Unnamed: 30"),
+        ("Representante ventas", "Unnamed: 32"),
+        ("Coordenador Ventas", "Unnamed: 34"),
+        ("Trilha", "Unnamed: 36"),
+    ),
 )
 
 

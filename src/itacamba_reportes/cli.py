@@ -11,6 +11,12 @@ if src_path not in sys.path:
     sys.path.insert(0, src_path)
 
 from itacamba_reportes.core.db.schema import ensure_schema_current, upgrade_db
+from itacamba_reportes.core.orchestrator import (
+    download_all_sap_inputs,
+    resolve_sap_period_bounds,
+    run_elt_cycle,
+    verify_db_connection_and_schema,
+)
 from itacamba_reportes.inputs.referencias.pipeline import run_pipeline as run_referencias
 from itacamba_reportes.inputs.cartera.pipeline import run_pipeline as run_cartera
 from itacamba_reportes.inputs.query.pipeline import run_pipeline as run_query
@@ -112,36 +118,77 @@ def run_all(
     force_cartera: bool = False,
     is_fin_de_mes: bool = False,
     corte_fecha: str | None = None,
+    fecha_desde: str | None = None,
+    incluir_hasta: bool = False,
+    download_sap: bool = False,
 ) -> int:
     t0 = perf_counter()
-    reset_pending_historial_export()
     logger.info("==================================================")
     logger.info("=== EJECUCIÓN GENERAL DE TODOS LOS PIPELINES   ===")
     logger.info("==================================================")
 
-    steps = [
-        ("REFERENCIAS", lambda: run_referencias(force=force)),
-        ("CARTERA", lambda: run_cartera(force=force or force_cartera)),
-        ("QUERY", lambda: run_query(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, force=force)),
-        ("PROYECCION", lambda: run_proyeccion(force=force)),
-        ("GD20", lambda: run_gd20(is_fin_de_mes=is_fin_de_mes, corte_fecha=corte_fecha, force=force)),
-        ("VENTAS BI (Capa mensual BD)", lambda: run_ventas_bi(do_export=False, is_closure=is_fin_de_mes)),
-        ("DESPACHO BI (Capa mensual BD)", lambda: run_despacho_bi(do_export=False, is_closure=is_fin_de_mes)),
-        ("DESPACHO MES (Transformación BD)", lambda: run_despacho_mes(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, do_export=False)),
-        (
-            "EXPORTACIONES (En Paralelo)",
-            lambda: export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes),
-        ),
-    ]
+    def _step1_db_and_sap() -> None:
+        verify_db_connection_and_schema()
+        p_low, p_high, y_low, y_high, date_to_q = resolve_sap_period_bounds(
+            fecha_desde=fecha_desde,
+            corte_fecha=corte_fecha,
+        )
+        download_all_sap_inputs(
+            p_low=p_low,
+            p_high=p_high,
+            y_low=y_low,
+            y_high=y_high,
+            date_to_query=date_to_q,
+        )
 
-    for name, func in steps:
-        logger.info("--> Ejecutando etapa: %s", name)
-        try:
-            func()
-        except Exception as exc:
-            logger.error("Fallo crítico en etapa %s: %s", name, exc)
-            _notify_cli_error_safe(f"CLI run-all: {name}", str(exc))
-            return 1
+    def _step2_fixed() -> None:
+        run_referencias(force=force)
+        run_proyeccion(force=force)
+
+    def _step3_cartera() -> None:
+        run_cartera(force=force or force_cartera)
+
+    def _step4_query() -> None:
+        q_kw: dict[str, object] = {}
+        if incluir_hasta:
+            q_kw["incluir_hasta"] = incluir_hasta
+        run_query(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, force=force, **q_kw)  # type: ignore[arg-type]
+        run_despacho_bi(do_export=False, is_closure=is_fin_de_mes)
+        run_despacho_mes(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, do_export=False, **q_kw)  # type: ignore[arg-type]
+
+    def _step5_gd20() -> None:
+        g_kw: dict[str, object] = {}
+        if fecha_desde:
+            g_kw["fecha_desde"] = fecha_desde
+        if incluir_hasta:
+            g_kw["incluir_hasta"] = incluir_hasta
+        run_gd20(is_fin_de_mes=is_fin_de_mes, corte_fecha=corte_fecha, force=force, **g_kw)  # type: ignore[arg-type]
+        run_ventas_bi(do_export=False, is_closure=is_fin_de_mes)
+
+    def _step6_exports() -> None:
+        export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes)
+
+    steps: list[tuple[int, str, object]] = []
+    if download_sap:
+        steps.append((1, "Verificación SQL y Descarga SAP", _step1_db_and_sap))
+    steps.extend([
+        (2, "REFERENCIAS y PROYECCIÓN", _step2_fixed),
+        (3, "CARTERA", _step3_cartera),
+        (4, "QUERY + DESPACHO BI + DESPACHO MES", _step4_query),
+        (5, "GD20 + VENTAS BI", _step5_gd20),
+        (6, "EXPORTACIONES (En Paralelo)", _step6_exports),
+    ])
+
+    failed_stage: list[tuple[str, Exception]] = []
+    ok = run_elt_cycle(
+        steps,  # type: ignore[arg-type]
+        on_step_error=lambda _n, name, _el, exc: failed_stage.append((name, exc)),
+    )
+    if not ok:
+        if failed_stage:
+            stage_name, exc = failed_stage[0]
+            _notify_cli_error_safe(f"CLI run-all: {stage_name}", str(exc))
+        return 1
 
     logger.info("==================================================")
     logger.info("=== TODOS LOS PIPELINES COMPLETADOS EN %.2fs ===", perf_counter() - t0)
@@ -240,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--force", action="store_true", help="Fuerza la ejecución completa (compatibilidad).")
     p_all.add_argument("--force-cartera", action="store_true", help="Fuerza re-ingesta de cartera ignorando cache.")
     p_all.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD para excluir filas de esa fecha en adelante.")
+    p_all.add_argument("--fecha-desde", default=None, help="Fecha inicio YYYY-MM-DD (opcional para GD20 / descarga SAP).")
+    p_all.add_argument("--incluir-hoy", action="store_true", help="Incluye la fecha de corte sin fin de mes.")
+    p_all.add_argument("--con-sap", "--download-sap", dest="download_sap", action="store_true", help="Descarga GD20 y Query desde SAP antes de correr el ETL.")
 
     p_sap = subparsers.add_parser("download-sap", help="Descarga un reporte parametrizado desde SAP GUI.")
     p_sap.add_argument("--transaction", "-t", required=True, help="Código de transacción SAP (ej: gd20, zbcs, sq01).")
@@ -466,7 +516,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run-all":
             force_all = getattr(args, "force", False)
             force_c = getattr(args, "force_cartera", False)
-            return run_all(force=force_all, force_cartera=force_c, is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha)
+            extra_kw: dict[str, object] = {}
+            if getattr(args, "fecha_desde", None):
+                extra_kw["fecha_desde"] = args.fecha_desde
+            if getattr(args, "incluir_hoy", False):
+                extra_kw["incluir_hasta"] = True
+            if getattr(args, "download_sap", False):
+                extra_kw["download_sap"] = True
+            return run_all(force=force_all, force_cartera=force_c, is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha, **extra_kw)  # type: ignore[arg-type]
         return 0
     except Exception as exc:
         logger.exception("Error en ejecución de %s: %s", args.command, exc)
