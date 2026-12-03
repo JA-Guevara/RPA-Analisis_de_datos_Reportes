@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
 import pandas as pd
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
-from itacamba_reportes.core.db.connection import engine
+from itacamba_reportes.core.audit.period_control import resolve_export_period_clause
+from itacamba_reportes.core.db.connection import engine, get_engine
 from itacamba_reportes.core.io.column_mappings import DESPACHO_BI_MAPPING, map_export_columns
 from itacamba_reportes.core.io.exporter import ExcelReportExporter
 from itacamba_reportes.core.settings import EnvConfig
@@ -19,13 +20,14 @@ def get_despacho_bi_dataframe(
     mes: int | None = None,
     from_history: bool = False,
 ) -> pd.DataFrame:
-    table_name = "hist_despacho_bi" if from_history else "int_despacho_bi"
-    params: dict[str, Any] = {}
-    where_sql = ""
-    if anio is not None and mes is not None:
-        where_sql = "WHERE anio = :anio AND mes = :mes"
-        params["anio"] = int(anio)
-        params["mes"] = int(mes)
+    active_eng = engine if isinstance(engine, Engine) else get_engine()
+    where_sql, params = resolve_export_period_clause(
+        "int_despacho_bi",
+        anio=anio,
+        mes=mes,
+        include_all_history=from_history,
+        eng=active_eng,
+    )
 
     query = f"""
     SELECT 
@@ -50,11 +52,11 @@ def get_despacho_bi_dataframe(
         cod_pagador, pagador, precio_pedido, unidad_entrega,
         fecha_facturacion, nro_factura, tipo_pos_pedido,
         documento_referencia, codigo_ferretero, rt
-    FROM [{table_name}]
+    FROM [int_despacho_bi]
     {where_sql}
     ORDER BY anio DESC, mes DESC, dia DESC, nro_pedido;
     """
-    with engine.connect() as conn:
+    with active_eng.connect() as conn:
         df = pd.read_sql(text(query), conn, params=params)
 
     mapped = map_export_columns(df, DESPACHO_BI_MAPPING)

@@ -33,9 +33,9 @@ Estado actual del bot frente a ese proceso:
 
 | Reporte | Acumula histórico | Detalle |
 |---|---|---|
-| VENTAS BI | Sí | `int_ventas_bi` guarda todas las versiones por documento (ver `ventas_bi/README.md`) |
-| DESPACHO BI | **No** | `int_despacho_bi` se reemplaza completo en cada corrida con el mes de `int_query`: hoy es solo el mes, no el histórico |
-| Histórico anterior | No cargado | HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) todavía no se carga a la BD |
+| `VENTAS BI` | `Sí` | `int_ventas_bi` acumula todos los períodos (`anio`, `mes`) y solo recalcula el mes abierto (`OPEN`) |
+| `DESPACHO BI` | `Sí` | `int_despacho_bi` acumula todos los períodos (`anio`, `mes`) y solo recalcula el mes abierto (`OPEN`) |
+| `Histórico anterior` | Importable | Se importa a `int_ventas_bi` e `int_despacho_bi` con `load-historial --before YYYY-MM` |
 
 ## Documentos de Arquitectura y Flujo
 
@@ -55,8 +55,8 @@ src/itacamba_reportes/
     gd20/                       movimientos contables SAP GD20 (BASE PANEL del mes)
     proyeccion/                 metas comerciales PROYECCION-SEMANAL.xlsx (RF y RF ajustado)
   outputs/                      vertical slices de salida (reportes y acumulados BI)
-    ventas_bi/                  histórico acumulado multianual de ventas (SCD Tipo 2)
-    despacho_bi/                histórico acumulado multianual de despachos
+    ventas_bi/                  histórico acumulado multianual de ventas (int_ventas_bi)
+    despacho_bi/                histórico acumulado multianual de despachos (int_despacho_bi)
     despacho_mes/               cierre y proyección del mes en curso (Query real + RF ajustado)
   sap/                          módulo RPA para automatización de descargas SAP GUI (selectors, session, actions)
   cli.py                        punto de entrada CLI con comandos run-* y run-all
@@ -80,11 +80,11 @@ El flujo operativo se basa en la separación estricta entre ingestión, transfor
        ▼  (transform.sql nativo en SQL Server)
 [Tablas Intermedias int_*]
        │
-       ▼  (Versionado SCD Tipo 2 y Agregaciones)
+       ▼  (Acumulación por (anio, mes) + bloqueo CLOSED)
 [Salidas Analíticas int_ventas_bi / int_despacho_bi / int_despacho_mes]
        │
        ├──► Power BI (DirectQuery / Import)
-       └──► Exportador Excel con hoja CONTROL
+       └──► Exportador Excel sin columnas técnicas
 ```
 
 Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
@@ -102,10 +102,10 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 | `python main.py run-cartera` | Ingesta de cartera y macro `ModificarDonaciones` a `int_cartera` |
 | `python main.py run-query` | Ingesta de ZBCS y filtrado del mes a `int_query` |
 | `python main.py run-proyeccion` | Ingesta de metas RF ajustado a `stg_proyeccion` |
-| `python main.py run-gd20 [--fin-de-mes]` | Ingesta y transformación de GD20 + actualización de `int_ventas_bi` |
-| `python main.py run-ventas-bi` | Acumulación SCD Tipo 2 y exportación de `VENTAS_BI_<fecha>.xlsx` |
-| `python main.py run-despacho-bi` | Transformación de despachos reales y exportación de `DESPACHO_BI_<fecha>.xlsx` |
-| `python main.py run-despacho-mes` | Resumen mensual Real + Proyección y exportación de `DESPACHO_MES_<fecha>.xlsx` |
+| `python main.py run-gd20 [--fin-de-mes]` | Ingesta y transformación de GD20 |
+| `python main.py run-ventas-bi` | Actualización del mes activo en tabla acumulativa `int_ventas_bi` |
+| `python main.py run-despacho-bi` | Actualización del mes activo en tabla acumulativa `int_despacho_bi` |
+| `python main.py run-despacho-mes` | Resumen mensual Real + Proyección y exportación de `DESPACHO_MES.xlsx` |
 | `python main.py run-all [--fin-de-mes]` | Ejecución integral secuencial de todos los pipelines |
 | `python main.py download-sap -t <tx> ...` | Descarga parametrizada de reportes desde SAP GUI (RPA) |
 | `python main.py init-db` | Aplica las migraciones Alembic pendientes (`alembic upgrade head`). Los demás comandos se niegan a correr si la BD no está en la última versión |

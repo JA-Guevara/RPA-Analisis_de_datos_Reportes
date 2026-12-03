@@ -14,8 +14,8 @@ Capa de servicios fundamentales compartidos por todos los slices, agnóstica a l
 - `reader.py`: `FastExcelReader` basado en la biblioteca en Rust `calamine` para lectura ultrarrápida de archivos Excel pesados, con fallback a `openpyxl`. Resuelve hojas de trabajo numéricas o por nombre, y gestiona alias de columnas.
 - `exporter.py`: `ExcelReportExporter` para volcar dataframes procesados a archivos `.xlsx` bajo `storage/exports/`, generando la hoja de datos principal `DATOS` y una hoja de auditoría `CONTROL`.
 
-### 3. `audit/` - Auditoría y Versionado
-- `hashing.py`: Generador de hashes criptográficos SHA-256 (`compute_row_hash`, `add_hashes_to_df`). Separa hashes de columnas origen (`source_hash`) y derivadas (`derived_hash`) para el versionado SCD Tipo 2.
+### 3. `audit/` - Auditoría y Control de Períodos
+- `period_control.py`: Control de períodos mensuales (`etl_period_control`, estados `OPEN`/`CLOSED`), bloqueo contra sobrescritura de meses cerrados (`ensure_period_writable`), transición automática de mes y bitácora diaria de cortes (`etl_daily_control`, `record_daily_snapshot`).
 - `tracker.py`: Registrador de ejecuciones en la tabla `pipeline_executions`, guardando estado (`SUCCESS`/`FAILED`), filas procesadas y duración en segundos.
 
 ### 4. `settings.py` - Configuración del Entorno

@@ -16,7 +16,6 @@ if str(SRC) not in sys.path:
 import pandas as pd
 from sqlalchemy import create_engine, text
 
-from itacamba_reportes.core.audit.hashing import add_hashes_to_df, compute_row_hash
 from itacamba_reportes.core.db.base import Base
 from itacamba_reportes.core.db.bulk import bulk_insert_df
 from itacamba_reportes.inputs.referencias.models import ChannelRefModel, RouteRefModel
@@ -38,31 +37,6 @@ class TestEltPipeline(unittest.TestCase):
 
         reconfigure_logging(cls._orig_log_path)
         cls._test_log_tmp.cleanup()
-
-    def test_audit_hashing(self):
-        row1 = {"col_a": "123", "col_b": "ABC"}
-        row2 = {"col_a": "123", "col_b": "ABC"}
-        row3 = {"col_a": "123", "col_b": "XYZ"}
-
-        h1 = compute_row_hash(row1, ("col_a", "col_b"))
-        h2 = compute_row_hash(row2, ("col_a", "col_b"))
-        h3 = compute_row_hash(row3, ("col_a", "col_b"))
-
-        self.assertEqual(h1, h2)
-        self.assertNotEqual(h1, h3)
-        self.assertEqual(len(h1), 64)
-
-    def test_add_hashes_to_df(self):
-        df = pd.DataFrame({
-            "src_1": ["A", "B"],
-            "src_2": [1, 2],
-            "der_1": ["X", "Y"],
-        })
-        df_hashed = add_hashes_to_df(df, ("src_1", "src_2"), ("der_1",))
-        self.assertIn("source_hash", df_hashed.columns)
-        self.assertIn("derived_hash", df_hashed.columns)
-        self.assertIn("full_hash", df_hashed.columns)
-        self.assertEqual(len(df_hashed), 2)
 
     def test_bulk_insert_with_engine(self):
         mem_engine = create_engine("sqlite:///:memory:")
@@ -254,9 +228,7 @@ class TestEltPipeline(unittest.TestCase):
                 "volumen": [15.5, 20.0],
                 "id": [1, 2],
                 "created_at": ["2026-10-22", "2026-10-22"],
-                "version": [1, 2],
-                "is_current": [True, True],
-                "source_hash": ["hash1", "hash2"],
+                "updated_at": ["2026-10-22", "2026-10-22"],
             })
 
             target = exporter.export(df_with_tech, "REPORTE_TEST")
@@ -273,9 +245,7 @@ class TestEltPipeline(unittest.TestCase):
             self.assertIn("volumen", headers)
             self.assertNotIn("id", headers)
             self.assertNotIn("created_at", headers)
-            self.assertNotIn("version", headers)
-            self.assertNotIn("is_current", headers)
-            self.assertNotIn("source_hash", headers)
+            self.assertNotIn("updated_at", headers)
 
     def test_exporter_multi_sheet_historial_ventas(self):
         import tempfile
@@ -290,7 +260,7 @@ class TestEltPipeline(unittest.TestCase):
                 "Nº documento": [1001, 1002],
                 "Cantidad": [10.5, 20.0],
                 "id": [1, 2],
-                "is_current": [True, True],
+                "updated_at": ["2026-10-26", "2026-10-26"],
             })
             df_despachos = pd.DataFrame({
                 "Documento venta": [5001, 5002],
@@ -315,7 +285,7 @@ class TestEltPipeline(unittest.TestCase):
             headers_v = [cell.value for cell in ws_v[1]]
             self.assertIn("Nº documento", headers_v)
             self.assertNotIn("id", headers_v)
-            self.assertNotIn("is_current", headers_v)
+            self.assertNotIn("updated_at", headers_v)
             self.assertEqual(ws_v.cell(2, headers_v.index("Nº documento") + 1).value, 1001)
             self.assertEqual(ws_v.cell(2, headers_v.index("Cantidad") + 1).value, 10.5)
 
@@ -422,10 +392,14 @@ class TestEltPipeline(unittest.TestCase):
         self.assertIn("CREATE TABLE int_cartera", res.stdout)
         self.assertIn("CREATE TABLE int_ref_ruta", res.stdout)
         self.assertIn("CREATE TABLE int_ventas_bi", res.stdout)
-        self.assertIn("CREATE TABLE hist_ventas_bi", res.stdout)
-        self.assertIn("CREATE TABLE hist_despacho_bi", res.stdout)
+        self.assertIn("CREATE TABLE int_despacho_bi", res.stdout)
         self.assertIn("CREATE TABLE etl_period_control", res.stdout)
+        self.assertIn("CREATE TABLE etl_daily_control", res.stdout)
         self.assertIn("CREATE TABLE pipeline_executions", res.stdout)
+        self.assertIn("ix_int_despacho_bi_fecha_salida", res.stdout)
+        self.assertNotIn("hist_ventas_bi", res.stdout)
+        self.assertNotIn("hist_despacho_bi", res.stdout)
+        self.assertNotIn("is_current", res.stdout)
         self.assertIn("0001_baseline", res.stdout)
 
     def test_column_mappings_export(self):
@@ -498,8 +472,11 @@ class TestEltPipeline(unittest.TestCase):
         mig_mod.op = MockOp()
         mig_mod.upgrade()
 
-        self.assertEqual(len(created_tables), 21)
-        self.assertEqual(len(Base.metadata.tables), 21)
+        self.assertEqual(len(created_tables), 20)
+        self.assertEqual(len(Base.metadata.tables), 20)
+        self.assertIn("etl_daily_control", created_tables)
+        self.assertNotIn("hist_ventas_bi", created_tables)
+        self.assertNotIn("hist_despacho_bi", created_tables)
         for tname, mtable in Base.metadata.tables.items():
             self.assertIn(tname, created_tables)
             m_cols = set(c.name for c in mtable.columns)
@@ -712,16 +689,15 @@ class TestEltPipeline(unittest.TestCase):
             with mem_eng.begin() as conn:
                 conn.execute(text("UPDATE int_gd20 SET cantidad = 20.0 WHERE documento_comercial = 'DOC1'"))
 
-            # 4. Segunda corrida: trunca int_ventas_bi y recarga limpio el mes actual sin duplicados
+            # 4. Segunda corrida: reemplaza limpio solo el mes actual sin duplicados
             updated = upsert_ventas_bi_scd2()
             self.assertEqual(updated, 1)
 
             with mem_eng.connect() as conn:
-                rows = conn.execute(text("SELECT id, cantidad, is_current, anio, mes FROM int_ventas_bi")).fetchall()
+                rows = conn.execute(text("SELECT id, cantidad, anio, mes FROM int_ventas_bi")).fetchall()
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(float(rows[0][1]), 20.0)
-                self.assertEqual(rows[0][2], 1)
-                self.assertEqual((rows[0][3], rows[0][4]), (2026, 12))
+                self.assertEqual((rows[0][2], rows[0][3]), (2026, 12))
         finally:
             conn_mod.set_engine(orig_engine)
 
@@ -767,22 +743,6 @@ class TestEltPipeline(unittest.TestCase):
 
         self.assertTrue(hasattr(SapSessionManager, "return_to_main_menu"))
         self.assertTrue(callable(execute_download_all_sap))
-
-    def test_vectorized_hashing_matches_row_hash_exactly(self):
-        df = pd.DataFrame({
-            "src_str": [" ABC ", None, "XYZ"],
-            "src_flt": [12.34567, float("nan"), 0.0],
-            "der_int": [10, 20, None],
-        })
-        df_vec = add_hashes_to_df(df.copy(), ("src_str", "src_flt"), ("der_int",))
-        for i, row in df.iterrows():
-            self.assertEqual(df_vec["source_hash"].iloc[i], compute_row_hash(row, ("src_str", "src_flt")))
-            self.assertEqual(df_vec["derived_hash"].iloc[i], compute_row_hash(row, ("der_int",)))
-            self.assertEqual(df_vec["full_hash"].iloc[i], compute_row_hash(row, ("src_str", "src_flt", "der_int")))
-
-        empty_df = pd.DataFrame({"src_str": pd.Series([], dtype="object"), "der_int": pd.Series([], dtype="int64")})
-        empty_hashed = add_hashes_to_df(empty_df, ("src_str",), ("der_int",))
-        self.assertEqual(len(empty_hashed), 0)
 
     def test_export_all_reports_parallel_reuses_in_memory_dfs(self):
         from unittest.mock import patch
@@ -1938,7 +1898,7 @@ class TestEltPipeline(unittest.TestCase):
 
         try:
             with mem_eng.begin() as conn:
-                conn.execute(text("INSERT INTO int_ventas_bi (ejercicio, documento_comercial, numero_documento, material, version, is_current, valid_from, cd_status, anio, mes) VALUES (2026, 1, 1, 1, 1, 1, '2026-11-01 00:00:00', 'PENDING', 2026, 11)"))
+                conn.execute(text("INSERT INTO int_ventas_bi (ejercicio, documento_comercial, numero_documento, material, anio, mes) VALUES (2026, 1, 1, 1, 2026, 11)"))
                 conn.execute(text("INSERT INTO int_despacho_bi (nro_pedido, cod_destinatario, codigo_cliente, dia, mes, anio) VALUES (1, 1, 1, 15, 11, 2026)"))
                 conn.execute(text("INSERT INTO int_despacho_mes (dia, codigo_cliente, despacho_t, rf, rf_ajustado_im, proyeccion) VALUES (15, 1, 10.0, 5.0, 5.0, 10.0)"))
 
@@ -2000,7 +1960,7 @@ class TestEltPipeline(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         v_tr.upsert_ventas_bi_scd2()
                 with mem_eng.connect() as conn:
-                    live_before = conn.execute(text("SELECT COUNT(*) FROM int_ventas_bi WHERE is_current = 1")).scalar()
+                    live_before = conn.execute(text("SELECT COUNT(*) FROM int_ventas_bi")).scalar()
                     self.assertEqual(live_before, 2)
 
                 updated = v_tr.upsert_ventas_bi_scd2()
@@ -2008,7 +1968,7 @@ class TestEltPipeline(unittest.TestCase):
 
             with mem_eng.connect() as conn:
                 active_rows = conn.execute(text(
-                    "SELECT numero_cuenta, cantidad FROM int_ventas_bi WHERE is_current = 1 ORDER BY numero_cuenta"
+                    "SELECT numero_cuenta, cantidad FROM int_ventas_bi ORDER BY numero_cuenta"
                 )).fetchall()
                 self.assertEqual(len(active_rows), 2)
                 self.assertEqual((active_rows[0][0], float(active_rows[0][1])), (33111010, -12.0))
@@ -2038,14 +1998,14 @@ class TestEltPipeline(unittest.TestCase):
         conn_mod.set_engine(mem_eng)
         try:
             with mem_eng.begin() as conn:
-                conn.exec_driver_sql("DROP INDEX IF EXISTS ix_int_ventas_bi_is_current_periodo")
-                conn.exec_driver_sql("DROP INDEX IF EXISTS ix_int_despacho_bi_anio_mes")
+                conn.exec_driver_sql("DROP INDEX IF EXISTS ix_int_ventas_bi_anio_mes")
+                conn.exec_driver_sql("DROP INDEX IF EXISTS ix_int_despacho_bi_fecha_salida")
             sync_table_indexes()
             insp = inspect(mem_eng)
             v_idx = {ix["name"] for ix in insp.get_indexes("int_ventas_bi")}
             d_idx = {ix["name"] for ix in insp.get_indexes("int_despacho_bi")}
-            self.assertIn("ix_int_ventas_bi_is_current_periodo", v_idx)
-            self.assertIn("ix_int_despacho_bi_anio_mes", d_idx)
+            self.assertIn("ix_int_ventas_bi_anio_mes", v_idx)
+            self.assertIn("ix_int_despacho_bi_fecha_salida", d_idx)
         finally:
             conn_mod.set_engine(orig_eng)
 
@@ -2503,10 +2463,10 @@ class TestEltPipeline(unittest.TestCase):
         import itacamba_reportes.core.db.connection as conn_mod
         from itacamba_reportes.core.audit.period_control import (
             consume_historial_export_periods,
+            record_daily_snapshot,
             reset_pending_historial_export,
         )
         from itacamba_reportes.core.db.base import Base
-        from itacamba_reportes.core.db.schema import sync_table_views
         from itacamba_reportes.core.settings import EnvConfig
         from itacamba_reportes.cli import export_all_reports_parallel
         from itacamba_reportes.outputs.despacho_bi import transform as d_tr
@@ -2524,7 +2484,6 @@ class TestEltPipeline(unittest.TestCase):
         Base.metadata.create_all(mem_eng)
         orig_eng = conn_mod._engine
         conn_mod.set_engine(mem_eng)
-        sync_table_views()
         reset_pending_historial_export()
 
         try:
@@ -2539,9 +2498,10 @@ class TestEltPipeline(unittest.TestCase):
 
                 sqlite_disp_sql = root / "disp_sqlite.sql"
                 sqlite_disp_sql.write_text(
-                    "DELETE FROM [int_despacho_bi];\n"
+                    "DELETE FROM [int_despacho_bi] WHERE anio = /* ANIO_CORTE */ AND mes = /* MES_CORTE */;\n"
                     "INSERT INTO [int_despacho_bi] (centro_origen, cod_material, material, fecha_salida, nro_pedido, cod_destinatario, despacho_t, traslados_t, dia, mes, anio, codigo_cliente) "
-                    "SELECT centro_origen, cod_material, material, fecha_salida, nro_pedido, cod_destinatario, despacho_t, traslados_t, dia, mes, anio, cod_destinatario FROM [int_query];\n",
+                    "SELECT centro_origen, cod_material, material, fecha_salida, nro_pedido, cod_destinatario, despacho_t, traslados_t, dia, mes, anio, cod_destinatario FROM [int_query] "
+                    "WHERE anio = /* ANIO_CORTE */ AND mes = /* MES_CORTE */;\n",
                     encoding="utf-8",
                 )
 
@@ -2584,16 +2544,16 @@ class TestEltPipeline(unittest.TestCase):
                      patch.object(EnvConfig, "OUT_VENTAS_PATH", ventas_xlsx), \
                      patch.object(EnvConfig, "OUT_DESPACHO_MES_PATH", dmes_xlsx), \
                      patch.object(d_tr, "SQL_PATH", sqlite_disp_sql):
-                    # 2. Carga inicial idempotente (dos veces no duplica)
+                    # 2. Carga inicial idempotente hacia int_ventas_bi / int_despacho_bi (dos veces no duplica)
                     load_res_1 = load_historial_ventas_excel()
                     load_res_2 = load_historial_ventas_excel()
                     self.assertEqual(load_res_1["periods"], ["2026-10"])
                     self.assertEqual(load_res_2["periods"], ["2026-10"])
                     with mem_eng.connect() as conn:
-                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_ventas_bi")).scalar(), 1)
-                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_despacho_bi")).scalar(), 1)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM int_ventas_bi")).scalar(), 1)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM int_despacho_bi")).scalar(), 1)
 
-                    # 3. Corrida diaria noviembre 2026: int_* solo guarda 2026-11, hist_* sigue en 2026-10
+                    # 3. Corrida diaria noviembre 2026: acumula en int_* manteniendo 2026-10 intacto; VENTAS.xlsx solo lleva 2026-11
                     with mem_eng.begin() as conn:
                         conn.execute(text(
                             "INSERT INTO int_query (fecha_salida, dia, mes, anio, nro_pedido, centro_origen, cod_destinatario, cod_material, material, despacho_t, traslados_t) "
@@ -2611,7 +2571,7 @@ class TestEltPipeline(unittest.TestCase):
                     d_tr.transform_despacho_bi()
                     transform_ventas_bi_month()
                     hist_mtime_before = hist_xlsx.stat().st_mtime_ns
-                    export_all_reports_parallel()
+                    export_all_reports_parallel(corte_fecha="2026-11-10")
                     hist_mtime_after = hist_xlsx.stat().st_mtime_ns
 
                     # En corrida diaria del mismo mes NO reescribe HISTORIAL VENTAS.xlsx
@@ -2627,10 +2587,11 @@ class TestEltPipeline(unittest.TestCase):
                         wb_v.close()
 
                     with mem_eng.connect() as conn:
-                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM vw_ventas_bi")).scalar(), 2)
-                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM vw_despacho_bi")).scalar(), 2)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM int_ventas_bi")).scalar(), 2)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM int_despacho_bi")).scalar(), 2)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM etl_daily_control")).scalar(), 1)
 
-                    # 4. Cambio automatico de mes: llega diciembre 2026 -> noviembre debe pasar a hist_* antes de truncar
+                    # 4. Cambio automatico de mes: llega diciembre 2026 -> noviembre pasa a CLOSED sin mover filas
                     with mem_eng.begin() as conn:
                         conn.execute(text("DELETE FROM int_query"))
                         conn.execute(text("DELETE FROM int_gd20"))
@@ -2645,36 +2606,62 @@ class TestEltPipeline(unittest.TestCase):
 
                     d_tr.transform_despacho_bi()
                     transform_ventas_bi_month()
-                    export_all_reports_parallel()
+                    export_all_reports_parallel(corte_fecha="2026-12-03")
 
-                    # Verificar promocion automatica de noviembre y separacion estricta diciembre vs historico
                     with mem_eng.connect() as conn:
                         self.assertEqual(
                             [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM int_ventas_bi ORDER BY anio, mes")).fetchall()],
-                            [(2026, 12)],
+                            [(2026, 10), (2026, 11), (2026, 12)],
                         )
                         self.assertEqual(
                             [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM int_despacho_bi ORDER BY anio, mes")).fetchall()],
-                            [(2026, 12)],
+                            [(2026, 10), (2026, 11), (2026, 12)],
                         )
                         self.assertEqual(
-                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM hist_ventas_bi ORDER BY anio, mes")).fetchall()],
-                            [(2026, 10), (2026, 11)],
-                        )
-                        self.assertEqual(
-                            [(r[0], r[1]) for r in conn.execute(text("SELECT anio, mes FROM hist_despacho_bi ORDER BY anio, mes")).fetchall()],
-                            [(2026, 10), (2026, 11)],
+                            [(r[0], r[1], r[2], r[3]) for r in conn.execute(text("SELECT anio, mes, status, is_active_month FROM etl_period_control ORDER BY anio, mes")).fetchall()],
+                            [(2026, 10, "CLOSED", 0), (2026, 11, "CLOSED", 0), (2026, 12, "OPEN", 1)],
                         )
 
+                    # VENTAS.xlsx mensual solo lleva diciembre; HISTORIAL lleva todo el acumulado (oct+nov+dic)
+                    wb_v2 = openpyxl.load_workbook(ventas_xlsx)
                     wb_h = openpyxl.load_workbook(hist_xlsx)
                     try:
+                        self.assertEqual(wb_v2["VENTAS BI"].max_row, 2)
+                        self.assertEqual(wb_v2["DESPACHOS BI"].max_row, 2)
                         self.assertEqual(wb_h.sheetnames, ["VENTAS", "DESPACHOS"])
-                        self.assertEqual(wb_h["VENTAS"].max_row, 3)  # header + oct + nov
-                        self.assertEqual(wb_h["DESPACHOS"].max_row, 3)  # header + oct + nov
+                        self.assertEqual(wb_h["VENTAS"].max_row, 4)
+                        self.assertEqual(wb_h["DESPACHOS"].max_row, 4)
                     finally:
+                        wb_v2.close()
                         wb_h.close()
 
-                    # 5. Cierre explicito de diciembre 2026 consolida sin duplicar
+                    # 5. Candado CLOSED: intentar reprocesar noviembre cerrado debe fallar sin alterar datos
+                    with mem_eng.begin() as conn:
+                        conn.execute(text("DELETE FROM int_query"))
+                        conn.execute(text("DELETE FROM int_gd20"))
+                        conn.execute(text(
+                            "INSERT INTO int_query (fecha_salida, dia, mes, anio, nro_pedido, centro_origen, cod_destinatario, cod_material, material, despacho_t, traslados_t) "
+                            "VALUES ('2026-11-15', 15, 11, 2026, 89999, '4B05', 9999, 3001, 'CEMENTO IF-40', 999.0, 0.0)"
+                        ))
+                        conn.execute(text(
+                            "INSERT INTO int_gd20 (ejercicio, periodo_contable, fe_contabilizacion, dia, mes, anio, documento_comercial, numero_documento, material, volumen_toneladas, ingreso_bruto, dpto) "
+                            "VALUES (2026, 11, '2026-11-15', 15, 11, 2026, 19999, 59999, 3001, 999.0, 999.0, 'SANTA CRUZ')"
+                        ))
+                    with self.assertRaises(RuntimeError):
+                        transform_ventas_bi_month()
+                    with self.assertRaises(RuntimeError):
+                        d_tr.transform_despacho_bi()
+                    with mem_eng.connect() as conn:
+                        nov_vol = conn.execute(text("SELECT volumen_toneladas FROM int_ventas_bi WHERE anio = 2026 AND mes = 11")).scalar()
+                        self.assertEqual(float(nov_vol), 22.0)
+
+                    # 6. Snapshot diario idempotente por fecha de corte + cierre explicito de diciembre
+                    record_daily_snapshot("2026-12-03")
+                    record_daily_snapshot("2026-12-04")
+                    with mem_eng.connect() as conn:
+                        daily = conn.execute(text("SELECT anio, mes, ventas_rows, despacho_rows FROM etl_daily_control ORDER BY fecha_corte")).fetchall()
+                        self.assertEqual(len(daily), 3)
+
                     close_res = close_month_and_export_historial(2026, 12)
                     self.assertTrue(close_res["consolidated"])
                     consume_historial_export_periods()
@@ -2683,7 +2670,7 @@ class TestEltPipeline(unittest.TestCase):
                             [(r[0], r[1], r[2]) for r in conn.execute(text("SELECT anio, mes, status FROM etl_period_control ORDER BY anio, mes")).fetchall()],
                             [(2026, 10, "CLOSED"), (2026, 11, "CLOSED"), (2026, 12, "CLOSED")],
                         )
-                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM hist_ventas_bi")).scalar(), 3)
+                        self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM int_ventas_bi")).scalar(), 3)
         finally:
             reset_pending_historial_export()
             conn_mod.set_engine(orig_eng)

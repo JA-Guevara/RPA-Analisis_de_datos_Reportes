@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from sqlalchemy import (
     BigInteger,
-    Boolean,
     Column,
     DateTime,
     Index,
@@ -105,35 +104,13 @@ class SalesBiBusinessMixin:
 class SalesBiIntModel(Base, SalesBiBusinessMixin, TimestampsMixin):
     __tablename__ = "int_ventas_bi"
     __table_args__ = (
-        Index("ix_int_ventas_bi_doc_ejercicio", "documento_comercial", "ejercicio"),
-        Index("ix_int_ventas_bi_fe_contabilizacion", "fe_contabilizacion"),
         Index("ix_int_ventas_bi_anio_mes", "anio", "mes"),
-        Index("ix_int_ventas_bi_is_current_periodo", "is_current", "ejercicio", "periodo_contable"),
+        Index("ix_int_ventas_bi_fe_contabilizacion", "fe_contabilizacion"),
+        Index("ix_int_ventas_bi_doc_ejercicio", "documento_comercial", "ejercicio"),
         Index("ix_int_ventas_bi_pagador", "pagador"),
         Index("ix_int_ventas_bi_destinatario", "destinatario"),
         Index("ix_int_ventas_bi_vendedor_ok", "vendedor_ok"),
         Index("ix_int_ventas_bi_material", "material"),
-    )
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-
-    version = Column(Integer, nullable=False, default=1)
-    is_current = Column(Boolean, nullable=False, default=True)
-    valid_from = Column(DateTime, nullable=False)
-    valid_to = Column(DateTime, nullable=True)
-
-    source_hash = Column(String(64), nullable=True)
-    derived_hash = Column(String(64), nullable=True)
-    full_row_hash = Column(String(64), nullable=True)
-    cd_status = Column(String(15), nullable=False, default="PENDING")
-
-
-class SalesBiHistModel(Base, SalesBiBusinessMixin, TimestampsMixin):
-    __tablename__ = "hist_ventas_bi"
-    __table_args__ = (
-        Index("ix_hist_ventas_bi_anio_mes", "anio", "mes"),
-        Index("ix_hist_ventas_bi_fe_contabilizacion", "fe_contabilizacion"),
-        Index("ix_hist_ventas_bi_doc_ejercicio", "documento_comercial", "ejercicio"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)

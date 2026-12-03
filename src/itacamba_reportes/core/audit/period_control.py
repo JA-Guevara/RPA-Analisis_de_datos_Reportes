@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import Boolean, Column, DateTime, Index, Integer, Numeric, String, inspect, text
@@ -42,6 +42,32 @@ class PeriodControlModel(Base, TimestampsMixin):
     notes = Column(String(500), nullable=True)
 
 
+# Bitacora de avance diario por fecha de corte vencida sin duplicar hechos
+class DailyControlModel(Base, TimestampsMixin):
+
+    __tablename__ = "etl_daily_control"
+    __table_args__ = (
+        Index("ix_etl_daily_control_fecha_corte", "fecha_corte", unique=True),
+        Index("ix_etl_daily_control_anio_mes", "anio", "mes"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    fecha_corte = Column(DateTime, nullable=False)
+    anio = Column(Integer, nullable=False)
+    mes = Column(Integer, nullable=False)
+
+    ventas_rows = Column(Integer, nullable=False, default=0)
+    ventas_ton = Column(Numeric(18, 4), nullable=False, default=0)
+    ventas_ingreso = Column(Numeric(18, 4), nullable=False, default=0)
+
+    despacho_rows = Column(Integer, nullable=False, default=0)
+    despacho_ton = Column(Numeric(18, 4), nullable=False, default=0)
+    despacho_traslados_ton = Column(Numeric(18, 4), nullable=False, default=0)
+
+    proyeccion_ton = Column(Numeric(18, 4), nullable=False, default=0)
+    executed_at = Column(DateTime, nullable=False)
+
+
 def mark_historial_export_needed(period: tuple[int, int]) -> None:
     with _HISTORIAL_DIRTY_LOCK:
         _PENDING_HISTORIAL_PERIODS.add((int(period[0]), int(period[1])))
@@ -76,6 +102,23 @@ def infer_dominant_period(table_name: str, eng: Engine | None = None, where_sql:
     return int(row[0]), int(row[1])
 
 
+def get_latest_period(table_name: str, eng: Engine | None = None) -> tuple[int, int] | None:
+    db_eng = eng or get_engine()
+    if not inspect(db_eng).has_table(table_name):
+        return None
+    with db_eng.connect() as conn:
+        row = conn.execute(
+            text(
+                f"SELECT anio, mes FROM [{table_name}] "
+                "WHERE anio IS NOT NULL AND mes IS NOT NULL "
+                "ORDER BY anio DESC, mes DESC"
+            )
+        ).fetchone()
+    if not row or row[0] is None or row[1] is None:
+        return None
+    return int(row[0]), int(row[1])
+
+
 def get_active_period(eng: Engine | None = None) -> tuple[int, int] | None:
     db_eng = eng or get_engine()
     insp = inspect(db_eng)
@@ -89,11 +132,71 @@ def get_active_period(eng: Engine | None = None) -> tuple[int, int] | None:
             ).fetchone()
             if row and row[0] is not None and row[1] is not None:
                 return int(row[0]), int(row[1])
+            row_open = conn.execute(
+                text(
+                    "SELECT anio, mes FROM [etl_period_control] "
+                    "WHERE status <> 'CLOSED' ORDER BY anio DESC, mes DESC"
+                )
+            ).fetchone()
+            if row_open and row_open[0] is not None and row_open[1] is not None:
+                return int(row_open[0]), int(row_open[1])
 
-    v_per = infer_dominant_period("int_ventas_bi", db_eng, where_sql="is_current = 1")
-    d_per = infer_dominant_period("int_despacho_bi", db_eng)
+    v_per = get_latest_period("int_ventas_bi", db_eng)
+    d_per = get_latest_period("int_despacho_bi", db_eng)
     candidates = [p for p in (v_per, d_per) if p is not None]
     return max(candidates) if candidates else None
+
+
+def resolve_export_period_clause(
+    table_name: str,
+    *,
+    anio: int | None = None,
+    mes: int | None = None,
+    include_all_history: bool = False,
+    eng: Engine | None = None,
+) -> tuple[str, dict[str, Any]]:
+    # Resuelve el filtro WHERE para leer mes en curso vs acumulado completo en tabla unica
+    if anio is not None and mes is not None:
+        return "WHERE anio = :anio AND mes = :mes", {"anio": int(anio), "mes": int(mes)}
+    if include_all_history:
+        return "", {}
+    target = get_active_period(eng) or get_latest_period(table_name, eng=eng)
+    if target is not None:
+        return "WHERE anio = :anio AND mes = :mes", {"anio": int(target[0]), "mes": int(target[1])}
+    return "", {}
+
+
+def ensure_period_writable(
+    anio: int,
+    mes: int,
+    *,
+    eng: Engine | None = None,
+    conn: Any | None = None,
+) -> None:
+    # Aborta cualquier reescritura automatica si el periodo esta cerrado (CLOSED)
+    if conn is not None:
+        insp = inspect(conn)
+        if not insp.has_table("etl_period_control"):
+            return
+        row = conn.execute(
+            text("SELECT status FROM [etl_period_control] WHERE anio = :y AND mes = :m"),
+            {"y": int(anio), "m": int(mes)},
+        ).fetchone()
+    else:
+        db_eng = eng or get_engine()
+        if not inspect(db_eng).has_table("etl_period_control"):
+            return
+        with db_eng.connect() as local_conn:
+            row = local_conn.execute(
+                text("SELECT status FROM [etl_period_control] WHERE anio = :y AND mes = :m"),
+                {"y": int(anio), "m": int(mes)},
+            ).fetchone()
+
+    if row and str(row[0]).upper() == "CLOSED":
+        raise RuntimeError(
+            f"El período {int(anio):04d}-{int(mes):02d} está CERRADO (CLOSED) en etl_period_control "
+            "y protegido contra sobrescritura automática."
+        )
 
 
 def _upsert_period_control_row(
@@ -205,6 +308,11 @@ def _fetch_dispatch_metrics(conn: Any, table_name: str, anio: int, mes: int) -> 
     return (int(row[0] or 0), float(row[1] or 0.0), float(row[2] or 0.0)) if row else (0, 0.0, 0.0)
 
 
+def _fetch_projection_total(conn: Any) -> float:
+    row = conn.execute(text("SELECT COALESCE(SUM(proyeccion), 0) FROM [int_despacho_mes]")).fetchone()
+    return float(row[0] or 0.0) if row else 0.0
+
+
 def consolidate_month_to_history(
     anio: int,
     mes: int,
@@ -213,72 +321,20 @@ def consolidate_month_to_history(
     notes: str | None = None,
     eng: Engine | None = None,
 ) -> dict[str, Any]:
-    from itacamba_reportes.outputs.despacho_bi.models import DispatchBiHistModel
-    from itacamba_reportes.outputs.ventas_bi.models import SalesBiHistModel
-
+    # Cierra y audita el periodo indicado directamente sobre las tablas acumulativas
     db_eng = eng or get_engine()
     insp = inspect(db_eng)
-    if not (insp.has_table("hist_ventas_bi") and insp.has_table("hist_despacho_bi")):
-        return {"anio": anio, "mes": mes, "ventas_rows": 0, "despacho_rows": 0, "consolidated": False}
-
-    has_int_ventas = insp.has_table("int_ventas_bi")
-    has_int_despacho = insp.has_table("int_despacho_bi")
+    has_ventas = insp.has_table("int_ventas_bi")
+    has_despacho = insp.has_table("int_despacho_bi")
     has_period_ctrl = insp.has_table("etl_period_control")
 
-    sales_cols = [
-        c.name
-        for c in SalesBiHistModel.__table__.columns
-        if c.name not in ("id", "created_at", "updated_at")
-    ]
-    disp_cols = [
-        c.name
-        for c in DispatchBiHistModel.__table__.columns
-        if c.name not in ("id", "created_at", "updated_at")
-    ]
+    if not (has_ventas or has_despacho):
+        return {"anio": anio, "mes": mes, "ventas_rows": 0, "despacho_rows": 0, "consolidated": False}
 
-    v_copied = 0
-    d_copied = 0
     now = datetime.now().replace(microsecond=0)
-
     with db_eng.begin() as conn:
-        if has_int_ventas:
-            v_count = conn.execute(
-                text("SELECT COUNT(*) FROM [int_ventas_bi] WHERE is_current = 1 AND anio = :y AND mes = :m"),
-                {"y": anio, "m": mes},
-            ).scalar() or 0
-            if int(v_count) > 0:
-                cols_sql = ", ".join(f"[{c}]" for c in sales_cols)
-                conn.execute(text("DELETE FROM [hist_ventas_bi] WHERE anio = :y AND mes = :m"), {"y": anio, "m": mes})
-                conn.execute(
-                    text(
-                        f"INSERT INTO [hist_ventas_bi] ({cols_sql}) "
-                        f"SELECT {cols_sql} FROM [int_ventas_bi] "
-                        f"WHERE is_current = 1 AND anio = :y AND mes = :m"
-                    ),
-                    {"y": anio, "m": mes},
-                )
-                v_copied = int(v_count)
-
-        if has_int_despacho:
-            d_count = conn.execute(
-                text("SELECT COUNT(*) FROM [int_despacho_bi] WHERE anio = :y AND mes = :m"),
-                {"y": anio, "m": mes},
-            ).scalar() or 0
-            if int(d_count) > 0:
-                cols_sql = ", ".join(f"[{c}]" for c in disp_cols)
-                conn.execute(text("DELETE FROM [hist_despacho_bi] WHERE anio = :y AND mes = :m"), {"y": anio, "m": mes})
-                conn.execute(
-                    text(
-                        f"INSERT INTO [hist_despacho_bi] ({cols_sql}) "
-                        f"SELECT {cols_sql} FROM [int_despacho_bi] "
-                        f"WHERE anio = :y AND mes = :m"
-                    ),
-                    {"y": anio, "m": mes},
-                )
-                d_copied = int(d_count)
-
-        v_hist_metrics = _fetch_sales_metrics(conn, "hist_ventas_bi", anio, mes)
-        d_hist_metrics = _fetch_dispatch_metrics(conn, "hist_despacho_bi", anio, mes)
+        v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes) if has_ventas else (0, 0.0, 0.0)
+        d_metrics = _fetch_dispatch_metrics(conn, "int_despacho_bi", anio, mes) if has_despacho else (0, 0.0, 0.0)
 
         if has_period_ctrl:
             _upsert_period_control_row(
@@ -287,30 +343,33 @@ def consolidate_month_to_history(
                 mes,
                 status="CLOSED" if close_period else "OPEN",
                 is_active_month=False if close_period else None,
-                ventas_metrics=v_hist_metrics,
-                despacho_metrics=d_hist_metrics,
+                ventas_metrics=v_metrics,
+                despacho_metrics=d_metrics,
                 closed_at=now if close_period else None,
                 notes=notes,
             )
 
-    if v_copied > 0 or d_copied > 0:
+    has_data = v_metrics[0] > 0 or d_metrics[0] > 0
+    if has_data:
         mark_historial_export_needed((anio, mes))
         logger.info(
-            "Período %04d-%02d consolidado a histórico permanente: hist_ventas_bi=%d filas | hist_despacho_bi=%d filas",
+            "Período %04d-%02d cerrado en BD: int_ventas_bi=%d filas (%.2f t) | int_despacho_bi=%d filas (%.2f t)",
             anio,
             mes,
-            v_copied,
-            d_copied,
+            v_metrics[0],
+            v_metrics[1],
+            d_metrics[0],
+            d_metrics[1],
         )
 
     return {
         "anio": anio,
         "mes": mes,
-        "ventas_rows": v_copied,
-        "despacho_rows": d_copied,
-        "hist_ventas_total": v_hist_metrics[0],
-        "hist_despacho_total": d_hist_metrics[0],
-        "consolidated": bool(v_copied > 0 or d_copied > 0),
+        "ventas_rows": v_metrics[0],
+        "despacho_rows": d_metrics[0],
+        "hist_ventas_total": v_metrics[0],
+        "hist_despacho_total": d_metrics[0],
+        "consolidated": bool(has_data),
     }
 
 
@@ -321,22 +380,31 @@ def prepare_period_transition(
     is_closure: bool = False,
     eng: Engine | None = None,
 ) -> tuple[int, int] | None:
+    # Protege meses cerrados y sella automaticamente meses abiertos previos al cambiar de mes
     db_eng = eng or get_engine()
     insp = inspect(db_eng)
     has_int_ventas = insp.has_table("int_ventas_bi")
     has_int_despacho = insp.has_table("int_despacho_bi")
     has_period_ctrl = insp.has_table("etl_period_control")
 
+    # 1. Candado estricto: jamás sobrescribir un período ya marcado CLOSED
+    ensure_period_writable(target_anio, target_mes, eng=db_eng)
+
     candidate_periods: set[tuple[int, int]] = set()
     with db_eng.connect() as conn:
         if has_int_ventas:
             for r in conn.execute(
-                text("SELECT DISTINCT anio, mes FROM [int_ventas_bi] WHERE is_current = 1 AND anio IS NOT NULL AND mes IS NOT NULL")
+                text("SELECT DISTINCT anio, mes FROM [int_ventas_bi] WHERE anio IS NOT NULL AND mes IS NOT NULL")
             ).fetchall():
                 candidate_periods.add((int(r[0]), int(r[1])))
         if has_int_despacho:
             for r in conn.execute(
                 text("SELECT DISTINCT anio, mes FROM [int_despacho_bi] WHERE anio IS NOT NULL AND mes IS NOT NULL")
+            ).fetchall():
+                candidate_periods.add((int(r[0]), int(r[1])))
+        if has_period_ctrl:
+            for r in conn.execute(
+                text("SELECT anio, mes FROM [etl_period_control] WHERE status <> 'CLOSED' OR status IS NULL")
             ).fetchall():
                 candidate_periods.add((int(r[0]), int(r[1])))
 
@@ -351,15 +419,15 @@ def prepare_period_transition(
         if has_period_ctrl:
             with db_eng.connect() as conn:
                 row = conn.execute(
-                    text("SELECT status, ventas_rows, despacho_rows FROM [etl_period_control] WHERE anio = :y AND mes = :m"),
+                    text("SELECT status FROM [etl_period_control] WHERE anio = :y AND mes = :m"),
                     {"y": prev_y, "m": prev_m},
                 ).fetchone()
-                if row and str(row[0]).upper() == "CLOSED" and (int(row[1] or 0) > 0 or int(row[2] or 0) > 0):
+                if row and str(row[0]).upper() == "CLOSED":
                     already_closed = True
 
         if not already_closed:
             logger.info(
-                "Cambio de mes detectado (%04d-%02d -> %04d-%02d): consolidando %04d-%02d al histórico antes de limpiar el mes en curso...",
+                "Cambio de mes detectado (%04d-%02d -> %04d-%02d): sellando %04d-%02d como CLOSED sin tocar sus filas...",
                 prev_y,
                 prev_m,
                 target_anio,
@@ -380,11 +448,12 @@ def prepare_period_transition(
         active_now = get_active_period(db_eng)
         set_active = (active_now is None or target_key >= active_now) and not is_closure
         with db_eng.begin() as conn:
+            # Durante la corrida (incluso en cierre de mes), el período queda OPEN hasta sellarse al final
             _upsert_period_control_row(
                 conn,
                 int(target_anio),
                 int(target_mes),
-                status="CLOSED" if is_closure else "OPEN",
+                status="OPEN",
                 is_active_month=True if set_active else None,
                 last_run_at=datetime.now().replace(microsecond=0),
             )
@@ -407,7 +476,7 @@ def update_open_period_metrics(
     has_int_despacho = insp.has_table("int_despacho_bi")
 
     with db_eng.begin() as conn:
-        v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes, extra_where="is_current = 1") if has_int_ventas else None
+        v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes) if has_int_ventas else None
         d_metrics = _fetch_dispatch_metrics(conn, "int_despacho_bi", anio, mes) if has_int_despacho else None
         _upsert_period_control_row(
             conn,
@@ -417,3 +486,110 @@ def update_open_period_metrics(
             despacho_metrics=d_metrics if d_metrics and d_metrics[0] > 0 else None,
             last_run_at=datetime.now().replace(microsecond=0),
         )
+
+
+def _normalize_cutoff_datetime(corte_fecha: date | datetime | str | None) -> datetime:
+    if isinstance(corte_fecha, datetime):
+        return corte_fecha.replace(hour=0, minute=0, second=0, microsecond=0)
+    if isinstance(corte_fecha, date):
+        return datetime(corte_fecha.year, corte_fecha.month, corte_fecha.day)
+    if isinstance(corte_fecha, str) and corte_fecha.strip():
+        parsed = date.fromisoformat(corte_fecha.strip()[:10])
+        return datetime(parsed.year, parsed.month, parsed.day)
+    now = datetime.now()
+    return datetime(now.year, now.month, now.day)
+
+
+def record_daily_snapshot(
+    corte_fecha: date | datetime | str | None = None,
+    *,
+    anio: int | None = None,
+    mes: int | None = None,
+    eng: Engine | None = None,
+) -> dict[str, Any]:
+    # Registra o actualiza en etl_daily_control la foto de cierre del dia vencido
+    db_eng = eng or get_engine()
+    insp = inspect(db_eng)
+    if not insp.has_table("etl_daily_control"):
+        return {"recorded": False}
+
+    cutoff_dt = _normalize_cutoff_datetime(corte_fecha)
+    if anio is not None and mes is not None:
+        target_y, target_m = int(anio), int(mes)
+    else:
+        active = get_active_period(db_eng)
+        target_y, target_m = active if active is not None else (cutoff_dt.year, cutoff_dt.month)
+
+    has_ventas = insp.has_table("int_ventas_bi")
+    has_despacho = insp.has_table("int_despacho_bi")
+    has_dmes = insp.has_table("int_despacho_mes")
+    now = datetime.now().replace(microsecond=0)
+
+    with db_eng.begin() as conn:
+        v_r, v_t, v_i = _fetch_sales_metrics(conn, "int_ventas_bi", target_y, target_m) if has_ventas else (0, 0.0, 0.0)
+        d_r, d_t, d_tr = _fetch_dispatch_metrics(conn, "int_despacho_bi", target_y, target_m) if has_despacho else (0, 0.0, 0.0)
+        p_t = _fetch_projection_total(conn) if has_dmes else 0.0
+
+        existing = conn.execute(
+            text("SELECT id FROM [etl_daily_control] WHERE fecha_corte = :fc"),
+            {"fc": cutoff_dt},
+        ).fetchone()
+
+        params = {
+            "fc": cutoff_dt,
+            "y": target_y,
+            "m": target_m,
+            "vr": v_r,
+            "vt": v_t,
+            "vi": v_i,
+            "dr": d_r,
+            "dt": d_t,
+            "dtr": d_tr,
+            "pt": p_t,
+            "now": now,
+        }
+        if existing is None:
+            conn.execute(
+                text(
+                    "INSERT INTO [etl_daily_control] ("
+                    "fecha_corte, anio, mes, ventas_rows, ventas_ton, ventas_ingreso, "
+                    "despacho_rows, despacho_ton, despacho_traslados_ton, proyeccion_ton, executed_at"
+                    ") VALUES (:fc, :y, :m, :vr, :vt, :vi, :dr, :dt, :dtr, :pt, :now)"
+                ),
+                params,
+            )
+        else:
+            conn.execute(
+                text(
+                    "UPDATE [etl_daily_control] SET "
+                    "anio = :y, mes = :m, ventas_rows = :vr, ventas_ton = :vt, ventas_ingreso = :vi, "
+                    "despacho_rows = :dr, despacho_ton = :dt, despacho_traslados_ton = :dtr, "
+                    "proyeccion_ton = :pt, executed_at = :now, updated_at = :now "
+                    "WHERE fecha_corte = :fc"
+                ),
+                params,
+            )
+
+    logger.info(
+        "Control diario registrado (%s | %04d-%02d): ventas=%.2f t (%d filas) | despacho=%.2f t | proyeccion=%.2f t",
+        cutoff_dt.strftime("%Y-%m-%d"),
+        target_y,
+        target_m,
+        v_t,
+        v_r,
+        d_t,
+        p_t,
+    )
+    return {
+        "recorded": True,
+        "fecha_corte": cutoff_dt.strftime("%Y-%m-%d"),
+        "anio": target_y,
+        "mes": target_m,
+        "ventas_rows": v_r,
+        "ventas_ton": v_t,
+        "ventas_ingreso": v_i,
+        "despacho_rows": d_r,
+        "despacho_ton": d_t,
+        "despacho_traslados_ton": d_tr,
+        "proyeccion_ton": p_t,
+    }

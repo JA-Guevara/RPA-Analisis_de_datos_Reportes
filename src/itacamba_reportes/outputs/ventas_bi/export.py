@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
 import pandas as pd
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
-from itacamba_reportes.core.db.connection import engine
+from itacamba_reportes.core.audit.period_control import resolve_export_period_clause
+from itacamba_reportes.core.db.connection import engine, get_engine
 from itacamba_reportes.core.io.column_mappings import VENTAS_BI_MAPPING, map_export_columns
 from itacamba_reportes.core.io.exporter import ExcelReportExporter
 from itacamba_reportes.core.settings import EnvConfig
@@ -19,16 +20,14 @@ def get_ventas_bi_dataframe(
     mes: int | None = None,
     from_history: bool = False,
 ) -> pd.DataFrame:
-    table_name = "hist_ventas_bi" if from_history else "int_ventas_bi"
-    clauses: list[str] = []
-    params: dict[str, Any] = {}
-    if not from_history:
-        clauses.append("is_current = 1")
-    if anio is not None and mes is not None:
-        clauses.append("anio = :anio AND mes = :mes")
-        params["anio"] = int(anio)
-        params["mes"] = int(mes)
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    active_eng = engine if isinstance(engine, Engine) else get_engine()
+    where_sql, params = resolve_export_period_clause(
+        "int_ventas_bi",
+        anio=anio,
+        mes=mes,
+        include_all_history=from_history,
+        eng=active_eng,
+    )
 
     query = f"""
     SELECT 
@@ -48,11 +47,11 @@ def get_ventas_bi_dataframe(
         dpto, region_m, ingreso_bruto, dpto_pagador, localidad_pagador,
         codigo_cliente, bonificaciones, centro_distribucion, zona_entrega,
         nombre_destinatario
-    FROM [{table_name}]
+    FROM [int_ventas_bi]
     {where_sql}
     ORDER BY fe_contabilizacion DESC, documento_comercial;
     """
-    with engine.connect() as conn:
+    with active_eng.connect() as conn:
         df = pd.read_sql(text(query), conn, params=params)
 
     # Reemplazo de regla Power Query: GENERIC -> EXPORTACION

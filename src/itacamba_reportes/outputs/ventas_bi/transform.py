@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from time import perf_counter
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from itacamba_reportes.core.audit.period_control import (
+    ensure_period_writable,
     infer_dominant_period,
     prepare_period_transition,
     update_open_period_metrics,
@@ -59,63 +59,79 @@ def _infer_gd20_period(active_eng: Engine) -> tuple[int, int] | None:
     return None
 
 
-def _insert_ventas_bi_sql(conn: object, valid_from: datetime) -> None:
+def _insert_ventas_bi_sql(
+    conn: object,
+    target_anio: int | None = None,
+    target_mes: int | None = None,
+) -> None:
     cols_sql = ", ".join(f"[{c}]" for c in BUSINESS_COLS)
+    if target_anio is not None and target_mes is not None:
+        conn.execute(  # type: ignore[attr-defined]
+            text(
+                f"INSERT INTO [int_ventas_bi] ({cols_sql}) "
+                f"SELECT {cols_sql} FROM [int_gd20] "
+                f"WHERE anio = :anio AND mes = :mes"
+            ),
+            {"anio": int(target_anio), "mes": int(target_mes)},
+        )
+        return
     conn.execute(  # type: ignore[attr-defined]
-        text(
-            f"INSERT INTO [int_ventas_bi] ("
-            f"{cols_sql}, [version], [is_current], [valid_from], [valid_to], [cd_status]"
-            f") "
-            f"SELECT {cols_sql}, 1, 1, :valid_from, NULL, 'PENDING' "
-            f"FROM [int_gd20]"
-        ),
-        {"valid_from": valid_from},
+        text(f"INSERT INTO [int_ventas_bi] ({cols_sql}) SELECT {cols_sql} FROM [int_gd20]")
     )
 
 
 def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = False) -> int:
     _ = force_rebuild
     t0 = perf_counter()
-    logger.info("Cargando capa mensual volátil en int_ventas_bi (SQL directo, mes en curso)...")
+    logger.info("Actualizando VENTAS BI en tabla acumulativa int_ventas_bi (solo mes activo)...")
     active_eng = engine if isinstance(engine, Engine) else get_engine()
 
+    period = _infer_gd20_period(active_eng)
+    if period is None:
+        with active_eng.connect() as conn:
+            cnt = conn.execute(text("SELECT COUNT(*) FROM [int_gd20]")).scalar() or 0
+        if int(cnt) == 0:
+            logger.warning("int_gd20 esta vacio, nada que cargar en int_ventas_bi")
+            return 0
+        raise ValueError("int_gd20 tiene registros sin periodo valido (anio/mes) para cargar int_ventas_bi.")
+
+    target_anio, target_mes = period
     with active_eng.connect() as conn:
         stats = conn.execute(
             text(
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(volumen_toneladas), 0), "
                 "COALESCE(SUM(ingreso_bruto), 0) "
-                "FROM [int_gd20]"
-            )
+                "FROM [int_gd20] WHERE anio = :y AND mes = :m"
+            ),
+            {"y": target_anio, "m": target_mes},
         ).fetchone()
 
     rows = int(stats[0]) if stats and stats[0] else 0
     if rows == 0:
-        logger.warning("int_gd20 esta vacio, nada que cargar en int_ventas_bi")
+        logger.warning("int_gd20 no tiene registros para %04d-%02d, nada que cargar en int_ventas_bi", target_anio, target_mes)
         return 0
 
     tot_vol = float(stats[1] or 0.0) if stats else 0.0
     tot_ing = float(stats[2] or 0.0) if stats else 0.0
 
-    period = _infer_gd20_period(active_eng)
-    if period is not None:
-        prepare_period_transition(period[0], period[1], is_closure=is_closure, eng=active_eng)
-
-    now = datetime.now().replace(microsecond=0)
-    is_sqlite = active_eng.dialect.name == "sqlite"
+    # Promociona meses abiertos previos a CLOSED y valida que el mes destino este abierto
+    prepare_period_transition(target_anio, target_mes, is_closure=is_closure, eng=active_eng)
 
     with active_eng.begin() as conn:
-        if is_sqlite:
-            conn.execute(text("DELETE FROM [int_ventas_bi]"))
-        else:
-            conn.execute(text("TRUNCATE TABLE [int_ventas_bi]"))
-        _insert_ventas_bi_sql(conn, now)
+        ensure_period_writable(target_anio, target_mes, conn=conn)
+        conn.execute(
+            text("DELETE FROM [int_ventas_bi] WHERE anio = :y AND mes = :m"),
+            {"y": target_anio, "m": target_mes},
+        )
+        _insert_ventas_bi_sql(conn, target_anio, target_mes)
 
-    if period is not None:
-        update_open_period_metrics(period[0], period[1], eng=active_eng)
+    update_open_period_metrics(target_anio, target_mes, eng=active_eng)
 
     logger.info(
-        "VENTAS BI mes en curso actualizado: %d filas (SQL directo limpio) | vol_gd20=%.2f t | ingreso_bruto=%.2f en %.2fs",
+        "VENTAS BI (%04d-%02d) actualizado en int_ventas_bi: %d filas | vol_gd20=%.2f t | ingreso_bruto=%.2f en %.2fs",
+        target_anio,
+        target_mes,
         rows,
         tot_vol,
         tot_ing,

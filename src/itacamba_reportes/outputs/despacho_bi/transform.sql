@@ -1,10 +1,10 @@
 -- ====================================================================
--- Slice: DESPACHO BI (Capa mensual volátil)
--- Transformación: int_query -> int_despacho_bi (mes en curso)
+-- Slice: DESPACHO BI (Tabla acumulativa por período anio/mes)
+-- Transformación: int_query -> int_despacho_bi (mes en curso protegido)
 -- ====================================================================
 
--- 1. Limpiar tabla mensual volátil en cada corrida (cálculo limpio acumulado)
-DELETE FROM [int_despacho_bi];
+-- 1. Limpiar únicamente el mes en curso antes de reinsertar el lote actualizado
+DELETE FROM [int_despacho_bi] WHERE anio = /* ANIO_CORTE */ AND mes = /* MES_CORTE */;
 
 -- 2. Insertar los despachos enriquecidos con cruces en BD
 WITH ref_cen AS (
@@ -209,4 +209,5 @@ LEFT JOIN ref_eq_e eq_e ON eq_e.equipo = (
 LEFT JOIN ref_alm_seg alm_seg ON alm_seg.descripcion_sap = c.attribute_10 AND alm_seg.rn = 1
 LEFT JOIN ref_alm_can alm_can ON alm_can.segmento = alm_seg.segmento AND alm_can.rn = 1
 LEFT JOIN ref_loc loc ON loc.localidad_despacho = q.localidad AND loc.rn = 1
-LEFT JOIN ref_sem sem ON sem.dia = q.dia AND sem.rn = 1;
+LEFT JOIN ref_sem sem ON sem.dia = q.dia AND sem.rn = 1
+WHERE q.anio = /* ANIO_CORTE */ AND q.mes = /* MES_CORTE */;

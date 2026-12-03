@@ -12,11 +12,11 @@ from itacamba_reportes.core.audit.period_control import (
     _fetch_sales_metrics,
     _upsert_period_control_row,
     consolidate_month_to_history,
-    infer_dominant_period,
+    get_active_period,
+    get_latest_period,
 )
 from itacamba_reportes.core.db.bulk import bulk_insert_df
 from itacamba_reportes.core.db.connection import get_engine
-from itacamba_reportes.core.db.schema import sync_table_views
 from itacamba_reportes.core.io.column_mappings import (
     DESPACHO_BI_MAPPING,
     VENTAS_BI_MAPPING,
@@ -26,9 +26,9 @@ from itacamba_reportes.core.io.exporter import ExcelReportExporter
 from itacamba_reportes.core.io.reader import list_excel_sheets, read_excel_sheet, resolve_excel_input
 from itacamba_reportes.core.settings import EnvConfig
 from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
-from itacamba_reportes.outputs.despacho_bi.models import DispatchBiHistModel
+from itacamba_reportes.outputs.despacho_bi.models import DispatchBiIntModel
 from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
-from itacamba_reportes.outputs.ventas_bi.models import SalesBiHistModel
+from itacamba_reportes.outputs.ventas_bi.models import SalesBiIntModel
 
 logger = logging.getLogger(__name__)
 
@@ -221,21 +221,21 @@ def load_historial_ventas_excel(
             f"El archivo '{target.name}' no contiene hojas 'VENTAS' ni 'DESPACHOS'. Hojas detectadas: {sheets}"
         )
 
-    sales_fields = {c.name for c in SalesBiHistModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
-    disp_fields = {c.name for c in DispatchBiHistModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
+    sales_fields = {c.name for c in SalesBiIntModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
+    disp_fields = {c.name for c in DispatchBiIntModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")}
 
     df_sales_ready = pd.DataFrame()
     if sales_sheet:
         raw_v = read_excel_sheet(target, sheet=sales_sheet, header_row=0).dropna(how="all")
         mapped_v = map_import_columns(raw_v, VENTAS_BI_MAPPING, allowed_fields=sales_fields)
-        df_sales_ready = _coerce_dataframe_to_model(mapped_v, SalesBiHistModel)
+        df_sales_ready = _coerce_dataframe_to_model(mapped_v, SalesBiIntModel)
 
     df_disp_ready = pd.DataFrame()
     if disp_sheet:
         raw_d = read_excel_sheet(target, sheet=disp_sheet, header_row=0).dropna(how="all")
         ext_disp_map = {**DESPACHO_BI_MAPPING, "nombre_cliente": "NOMBRE CLIENTE"}
         mapped_d = map_import_columns(raw_d, ext_disp_map, allowed_fields=disp_fields)
-        df_disp_ready = _coerce_dataframe_to_model(mapped_d, DispatchBiHistModel)
+        df_disp_ready = _coerce_dataframe_to_model(mapped_d, DispatchBiIntModel)
 
     eng = get_engine()
     all_periods: set[tuple[int, int]] = set()
@@ -243,20 +243,20 @@ def load_historial_ventas_excel(
 
     with eng.begin() as conn:
         if replace_all:
-            conn.execute(text("DELETE FROM [hist_ventas_bi]"))
-            conn.execute(text("DELETE FROM [hist_despacho_bi]"))
+            conn.execute(text("DELETE FROM [int_ventas_bi]"))
+            conn.execute(text("DELETE FROM [int_despacho_bi]"))
 
         v_periods = _upsert_imported_partitions(
-            conn, eng, SalesBiHistModel, df_sales_ready, "fe_contabilizacion", only_before_period
+            conn, eng, SalesBiIntModel, df_sales_ready, "fe_contabilizacion", only_before_period
         )
         d_periods = _upsert_imported_partitions(
-            conn, eng, DispatchBiHistModel, df_disp_ready, "fecha_salida", only_before_period
+            conn, eng, DispatchBiIntModel, df_disp_ready, "fecha_salida", only_before_period
         )
         all_periods = v_periods | d_periods
 
         for y, m in sorted(all_periods):
-            v_m = _fetch_sales_metrics(conn, "hist_ventas_bi", y, m)
-            d_m = _fetch_dispatch_metrics(conn, "hist_despacho_bi", y, m)
+            v_m = _fetch_sales_metrics(conn, "int_ventas_bi", y, m)
+            d_m = _fetch_dispatch_metrics(conn, "int_despacho_bi", y, m)
             _upsert_period_control_row(
                 conn,
                 y,
@@ -268,9 +268,8 @@ def load_historial_ventas_excel(
                 notes=f"Carga desde {target.name}",
             )
 
-    sync_table_views()
     logger.info(
-        "Histórico importado desde '%s': %d filas VENTAS, %d filas DESPACHOS en %d período(s)",
+        "Histórico importado directo a tablas acumulativas desde '%s': %d filas VENTAS, %d filas DESPACHOS en %d período(s)",
         target.name,
         len(df_sales_ready),
         len(df_disp_ready),
@@ -292,9 +291,13 @@ def close_month_and_export_historial(
 ) -> dict[str, Any]:
     eng = get_engine()
     if anio is None or mes is None:
-        inferred = infer_dominant_period("int_ventas_bi", eng=eng, where_sql="is_current = 1") or infer_dominant_period("int_despacho_bi", eng=eng)
+        inferred = (
+            get_active_period(eng)
+            or get_latest_period("int_ventas_bi", eng=eng)
+            or get_latest_period("int_despacho_bi", eng=eng)
+        )
         if inferred is None:
-            raise ValueError("No hay datos mensuales cargados en int_ventas_bi ni int_despacho_bi para cerrar/consolidar.")
+            raise ValueError("No hay datos cargados en int_ventas_bi ni int_despacho_bi para cerrar/consolidar.")
         anio, mes = inferred
 
     summary = consolidate_month_to_history(

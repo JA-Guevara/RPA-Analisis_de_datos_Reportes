@@ -90,23 +90,12 @@ class DispatchBiBusinessMixin:
 class DispatchBiIntModel(Base, DispatchBiBusinessMixin, TimestampsMixin):
     __tablename__ = "int_despacho_bi"
     __table_args__ = (
+        Index("ix_int_despacho_bi_anio_mes", "anio", "mes"),
+        Index("ix_int_despacho_bi_fecha_salida", "fecha_salida"),
         Index("ix_int_despacho_bi_pedido", "nro_pedido"),
         Index("ix_int_despacho_bi_destinatario", "cod_destinatario"),
         Index("ix_int_despacho_bi_cliente", "codigo_cliente"),
         Index("ix_int_despacho_bi_fecha", "dia"),
-        Index("ix_int_despacho_bi_anio_mes", "anio", "mes"),
-    )
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-
-
-class DispatchBiHistModel(Base, DispatchBiBusinessMixin, TimestampsMixin):
-    __tablename__ = "hist_despacho_bi"
-    __table_args__ = (
-        Index("ix_hist_despacho_bi_anio_mes", "anio", "mes"),
-        Index("ix_hist_despacho_bi_pedido", "nro_pedido"),
-        Index("ix_hist_despacho_bi_cliente", "codigo_cliente"),
-        Index("ix_hist_despacho_bi_fecha", "dia"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)

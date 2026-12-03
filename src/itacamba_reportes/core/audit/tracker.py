@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from sqlalchemy import BigInteger, Column, DateTime, Integer, Numeric, String, Text, func
-from sqlalchemy.orm import Session
+from sqlalchemy import Column, DateTime, Integer, Numeric, String, Text, func
 
 from itacamba_reportes.core.db.base import Base
 from itacamba_reportes.core.db.connection import get_session

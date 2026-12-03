@@ -1,10 +1,9 @@
-# Slice de Salida: VENTAS BI (Histórico Multianual con Versionado)
+# Slice de Salida: VENTAS BI (Histórico Multianual Unificado)
 
 ## Descripción
-Consolida el histórico acumulado de ventas para consumo en Power BI. Reemplaza la Power Query `VENTAS BI` y el archivo `HISTORIAL VENTAS.xlsx`.
+Consolida el histórico acumulado de ventas y el mes en curso en una única tabla SQL (`int_ventas_bi`) para consumo analítico y Power BI.
 
-## Reglas de Acumulación SCD Tipo 2
-- **Llave de Negocio**: `[ejercicio, documento_comercial, numero_documento, material]`.
-- **Nuevos documentos**: Se insertan como versión 1 con `is_current = 1`.
-- **Cambio en columnas SAP (`source_hash`)**: Se crea una nueva versión (versión $N+1$) y la anterior pasa a `is_current = 0`.
-- **Cambio solo en derivadas (`derived_hash`)**: **pendiente**. Se detecta y se cuenta en el log, pero no se actualiza la fila (falta el UPDATE). Hasta implementarlo, después de corregir una regla hay que reconstruir el mes.
+## Reglas de Acumulación por Período (`etl_period_control`)
+- **Partición Lógica**: `(anio, mes)`.
+- **Mes activo (`OPEN`)**: En cada corrida se reemplaza únicamente `WHERE anio = :anio AND mes = :mes` desde `int_gd20`.
+- **Meses anteriores (`CLOSED`)**: Quedan bloqueados contra sobrescritura (`ensure_period_writable`) y conviven en la misma tabla `int_ventas_bi`.

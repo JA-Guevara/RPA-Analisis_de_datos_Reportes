@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any
 
 from itacamba_reportes.core.settings import EnvConfig
 from itacamba_reportes.sap.exceptions import SapLoginError

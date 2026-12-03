@@ -16,15 +16,6 @@ TECHNICAL_COLUMNS = frozenset({
     "id",
     "created_at",
     "updated_at",
-    "version",
-    "is_current",
-    "valid_from",
-    "valid_to",
-    "source_hash",
-    "derived_hash",
-    "full_hash",
-    "full_row_hash",
-    "cd_status",
 })
 
 

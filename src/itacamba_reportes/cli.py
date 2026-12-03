@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -28,7 +27,7 @@ from itacamba_reportes.outputs.despacho_bi.pipeline import run_pipeline as run_d
 from itacamba_reportes.outputs.despacho_mes.pipeline import run_pipeline as run_despacho_mes
 from itacamba_reportes.core.audit.period_control import (
     consume_historial_export_periods,
-    reset_pending_historial_export,
+    record_daily_snapshot,
 )
 from itacamba_reportes.outputs.historial_ventas.export import (
     close_month_and_export_historial,
@@ -76,6 +75,11 @@ def export_all_reports_parallel(
     df_despachos = results["DESPACHO BI DF"]  # type: ignore[assignment]
     ventas_path = export_ventas_mensual(df_ventas=df_ventas, df_despachos=df_despachos)
     logger.info("Exportación completada: %s (hojas VENTAS BI y DESPACHOS BI del mes)", getattr(ventas_path, "name", ventas_path))
+
+    try:
+        record_daily_snapshot(corte_fecha=corte_fecha)
+    except Exception as exc:
+        logger.warning("No se pudo registrar snapshot diario en etl_daily_control: %s", exc)
 
     if is_fin_de_mes:
         close_month_and_export_historial(export_excel=False)
@@ -268,17 +272,17 @@ def main(argv: list[str] | None = None) -> int:
     p_gd20.add_argument("--force", action="store_true", help="Fuerza la ejecución completa (compatibilidad).")
     p_gd20.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD para excluir filas de esa fecha en adelante.")
 
-    subparsers.add_parser("run-ventas-bi", help="Pipeline VENTAS BI -> capa mensual int_ventas_bi y exporta.")
-    subparsers.add_parser("run-despacho-bi", help="Pipeline DESPACHO BI -> capa mensual int_despacho_bi y exporta.")
+    subparsers.add_parser("run-ventas-bi", help="Pipeline VENTAS BI -> tabla acumulativa int_ventas_bi y exporta.")
+    subparsers.add_parser("run-despacho-bi", help="Pipeline DESPACHO BI -> tabla acumulativa int_despacho_bi y exporta.")
     p_dmes = subparsers.add_parser("run-despacho-mes", help="Pipeline DESPACHO MES -> resumen mensual y proyección.")
     p_dmes.add_argument("--fin-de-mes", action="store_true", help="Incluye todos los días hasta el cierre.")
     p_dmes.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
-    subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) desde tablas históricas.")
-    p_load_hist = subparsers.add_parser("load-historial", help="Importa HISTORIAL VENTAS.xlsx inicial hacia hist_ventas_bi y hist_despacho_bi.")
+    subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) desde tablas acumulativas.")
+    p_load_hist = subparsers.add_parser("load-historial", help="Importa HISTORIAL VENTAS.xlsx inicial hacia int_ventas_bi e int_despacho_bi.")
     p_load_hist.add_argument("--file", default=None, help="Ruta manual de HISTORIAL VENTAS.xlsx (por defecto PATH_HISTORIAL_VENTAS).")
     p_load_hist.add_argument("--before", default=None, help="Importar solo períodos anteriores a YYYY-MM (ej: 2026-12).")
     p_load_hist.add_argument("--replace-all", action="store_true", help="Reemplaza todo el histórico existente en BD.")
-    p_close_m = subparsers.add_parser("close-month", help="Consolida el mes en curso hacia tablas históricas y regenera HISTORIAL VENTAS.xlsx.")
+    p_close_m = subparsers.add_parser("close-month", help="Sella el mes en curso como CLOSED en etl_period_control y regenera HISTORIAL VENTAS.xlsx.")
     p_close_m.add_argument("--year", type=int, default=None, help="Año del período a consolidar.")
     p_close_m.add_argument("--month", type=int, default=None, help="Mes del período a consolidar (1..12).")
 

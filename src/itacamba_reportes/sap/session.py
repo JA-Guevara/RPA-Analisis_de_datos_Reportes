@@ -8,17 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from itacamba_reportes.sap.exceptions import (
-    SapAutomationError,
     SapConnectionError,
     SapElementNotFoundError,
 )
 from itacamba_reportes.sap.selectors import (
     BTN_ENTER_KEY,
-    POPUP_MULTILOGON_CONFIRM,
-    POPUP_MULTILOGON_OPT2,
     STATUS_BAR,
     WND_MAIN,
-    WND_MODAL_1,
 )
 
 logger = logging.getLogger(__name__)

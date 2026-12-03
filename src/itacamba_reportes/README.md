@@ -11,7 +11,7 @@ El sistema sigue estrictamente los principios de **Database-First ELT + Vertical
 
 ## 2. Mapa de Módulos
 
-- `core/`: Motor compartido de base de datos, conexión a SQL Server, bulk inserts, lector Calamine y hashing SCD2.
+- `core/`: Motor compartido de base de datos, conexión a SQL Server, bulk inserts, lector Calamine, auditoría de períodos y bitácora diaria.
 - `inputs/`: Vertical slices de ingesta y normalización:
   - `referencias/`: Catálogos maestros (Almacenes, Centros, Materiales, Equipos, Localidades, Semanas).
   - `cartera/`: Padrón general de clientes y normalización de donaciones.
@@ -19,8 +19,8 @@ El sistema sigue estrictamente los principios de **Database-First ELT + Vertical
   - `proyeccion/`: Proyecciones comerciales semanales (RF Ajustado).
   - `gd20/`: Facturación comercial de SAP GD20 -> BASE PANEL.
 - `outputs/`: Vertical slices de generación y acumulación de reportes para Power BI:
-  - `ventas_bi/`: Histórico acumulativo multianual de facturación con SCD Tipo 2 (SHA-256).
-  - `despacho_bi/`: Histórico acumulativo real de despachos.
+  - `ventas_bi/`: Tabla acumulativa multianual `int_ventas_bi` particionada por `(anio, mes)` con bloqueo `CLOSED` para meses históricos.
+  - `despacho_bi/`: Tabla acumulativa multianual `int_despacho_bi` particionada por `(anio, mes)` con bloqueo `CLOSED` para meses históricos.
   - `despacho_mes/`: Resumen del mes en curso combinando despacho real + proyección comercial (`UNION ALL`).
 
 ## 3. Comandos CLI

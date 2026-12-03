@@ -3,8 +3,6 @@ from __future__ import annotations
 import logging
 from time import perf_counter
 
-from sqlalchemy import text
-
 from itacamba_reportes.core.audit.tracker import record_execution
 from itacamba_reportes.core.db.connection import engine
 from itacamba_reportes.core.io.reader import FastExcelReader
