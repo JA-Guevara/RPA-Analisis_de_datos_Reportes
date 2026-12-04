@@ -11,6 +11,14 @@ WITH ranked_cartera AS (
         ROW_NUMBER() OVER(PARTITION BY s.cliente ORDER BY s.orden_origen ASC) AS rn
     FROM [stg_cartera] s
     WHERE s.cliente IS NOT NULL AND s.cliente > 0
+),
+ref_donacion AS (
+    SELECT
+        UPPER(LTRIM(RTRIM(nombre_cliente))) AS key_cliente,
+        MAX(LTRIM(RTRIM(valor))) AS valor
+    FROM [int_ref_donacion]
+    WHERE nombre_cliente IS NOT NULL AND LTRIM(RTRIM(nombre_cliente)) <> ''
+    GROUP BY UPPER(LTRIM(RTRIM(nombre_cliente)))
 )
 INSERT INTO [int_cartera] (
     orden_origen,
@@ -47,7 +55,7 @@ SELECT
     s.attribute_7,
     s.attribute_6,
     s.region,
-    UPPER(REPLACE(s.region_nombre, 'POTOSÍ', 'POTOSI')) AS region_nombre,
+    REPLACE(REPLACE(UPPER(s.region_nombre), 'POTOSÍ', 'POTOSI'), 'BO/PT', 'POTOSI') AS region_nombre,
     s.grupo_cuentas,
     s.sector,
     s.sector_desc,
@@ -58,28 +66,20 @@ SELECT
     s.grupo_vendedores,
     s.equipo,
     
-    -- Macro ModificarDonaciones
+    -- Macro ModificarDonaciones (desde int_ref_donacion)
     CASE 
-        WHEN s.nombre_cliente IN (
-            'Cliente Donaciones',
-            'DONACIONES DTM',
-            'CLIENTE GENERICO SIN FACTURA',
-            'DONACIONES COMERCIAL'
-        ) THEN 'DONACION'
+        WHEN d.valor IS NOT NULL THEN d.valor
         ELSE COALESCE(s.vendedor, '0')
     END AS vendedor,
     
     CASE 
-        WHEN s.nombre_cliente IN (
-            'Cliente Donaciones',
-            'DONACIONES DTM',
-            'CLIENTE GENERICO SIN FACTURA',
-            'DONACIONES COMERCIAL'
-        ) THEN 'DONACION'
+        WHEN d.valor IS NOT NULL THEN d.valor
         ELSE COALESCE(s.coordinador, '0')
     END AS coordinador,
 
     s.canal,
     s.condicion_pago
 FROM ranked_cartera s
+LEFT JOIN ref_donacion d
+    ON d.key_cliente = UPPER(LTRIM(RTRIM(s.nombre_cliente)))
 WHERE s.rn = 1;

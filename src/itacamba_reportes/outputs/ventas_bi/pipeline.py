@@ -16,11 +16,16 @@ def run_pipeline(
     do_export: bool = True,
     return_df: bool = False,
     is_closure: bool = False,
+    target_month: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     t0 = perf_counter()
     logger.info("=== Iniciando pipeline VENTAS BI (Mes en curso) ===")
     try:
-        affected_rows = transform_ventas_bi_month(force_rebuild=force_rebuild, is_closure=is_closure)
+        affected_rows = transform_ventas_bi_month(
+            force_rebuild=force_rebuild,
+            is_closure=is_closure,
+            target_month=target_month,
+        )
         export_file = None
         df = None
         if do_export:

@@ -68,3 +68,52 @@ class RouteRefModel(Base, TimestampsMixin):
     ruta = Column(String(200))
     departamento = Column(String(100))
     localidad = Column(String(150))
+
+
+class TransferRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_traslado"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    centro_proveedor = Column(String(20), index=True)
+    codigo_destinatario = Column(BigInteger, index=True)
+
+
+class MaterialRenameRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_renombre_material"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    descripcion_sap = Column(String(200), index=True)
+    descripcion_reporte = Column(String(200))
+
+
+class DispatchMonthProductRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_producto_despacho_mes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    producto = Column(String(200), index=True)
+
+
+class DonationRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_donacion"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    nombre_cliente = Column(String(200), index=True)
+    valor = Column(String(50))
+
+
+class FixedSellerRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_vendedor_fijo"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    codigo_cliente = Column(BigInteger, index=True)
+    departamento = Column(String(100), index=True)
+    vendedor = Column(String(150))
+
+
+class ParameterRefModel(Base, TimestampsMixin):
+    __tablename__ = "int_ref_parametro"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    parametro = Column(String(100), index=True)
+    valor = Column(String(200))
+    descripcion = Column(String(300))

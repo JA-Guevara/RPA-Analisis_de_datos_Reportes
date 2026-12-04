@@ -15,10 +15,16 @@ from itacamba_reportes.core.audit.period_control import DailyControlModel, Perio
 from itacamba_reportes.inputs.referencias.models import (
     CenterRefModel,
     ChannelRefModel,
+    DispatchMonthProductRefModel,
+    DonationRefModel,
+    FixedSellerRefModel,
     LocalityRefModel,
     MaterialRefModel,
-    SalesTeamRefModel,
+    MaterialRenameRefModel,
+    ParameterRefModel,
     RouteRefModel,
+    SalesTeamRefModel,
+    TransferRefModel,
     WeekRefModel,
 )
 from itacamba_reportes.inputs.cartera.models import CustomerStgModel, CustomerIntModel
@@ -106,10 +112,36 @@ def ensure_all_tables_exist() -> None:
     sync_table_indexes()
 
 
+def count_closed_periods(eng: Any | None = None) -> int:
+    from sqlalchemy import inspect, text
+
+    db_eng = eng or get_engine()
+    insp = inspect(db_eng)
+    if not insp.has_table("etl_period_control"):
+        return 0
+    with db_eng.connect() as conn:
+        cnt = conn.execute(
+            text("SELECT COUNT(*) FROM [etl_period_control] WHERE UPPER(status) = 'CLOSED'")
+        ).scalar()
+    return int(cnt or 0)
+
+
+def _assert_destructive_db_allowed(action: str, *, allow_closed: bool, eng: Any | None = None) -> None:
+    if allow_closed:
+        return
+    closed_cnt = count_closed_periods(eng=eng)
+    if closed_cnt > 0:
+        raise RuntimeError(
+            f"Operación '{action}' bloqueada: existen {closed_cnt} período(s) CERRADO(S) (CLOSED) en etl_period_control. "
+            "En producción realiza respaldo de BD antes y pasa --allow-closed únicamente si deseas borrar histórico cerrado."
+        )
+
+
 def upgrade_db(reset_alembic: bool = False) -> None:
+    from sqlalchemy import inspect, text
+
     eng = get_engine()
     logger.info("Aplicando migraciones Alembic en %s...", eng.url.database)
-    from sqlalchemy import text
     if reset_alembic:
         with eng.begin() as conn:
             conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
@@ -121,33 +153,55 @@ def upgrade_db(reset_alembic: bool = False) -> None:
         logger.error("Error crítico aplicando migraciones Alembic: %s", exc)
         raise
 
-    ensure_all_tables_exist()
+    insp = inspect(eng)
+    missing = [name for name in Base.metadata.tables if not insp.has_table(name)]
+    if missing:
+        raise RuntimeError(
+            f"Alembic finalizó pero faltan tablas esperadas en BD: {missing}. Revisa el historial de migraciones."
+        )
     logger.info("Base de Datos en la version %s con todas las tablas sincronizadas", head_revision())
 
 
-def ensure_schema_current() -> None:
+def ensure_schema_current(auto_migrate: bool | None = None) -> None:
+    from sqlalchemy import inspect
+
     head = head_revision()
     current = current_revision()
-    if current != head:
-        logger.warning(
-            "La Base de Datos esta en la version '%s' (esperada: '%s'). Aplicando migraciones automaticamente...",
-            current or "sin migrar",
-            head,
-        )
-        upgrade_db()
-        return
+    allow_auto = EnvConfig.SCHEMA_AUTO_MIGRATE if auto_migrate is None else bool(auto_migrate)
 
-    from sqlalchemy import inspect
+    if current != head:
+        if allow_auto:
+            logger.warning(
+                "La Base de Datos esta en la version '%s' (esperada: '%s'). Aplicando migraciones automaticamente...",
+                current or "sin migrar",
+                head,
+            )
+            upgrade_db()
+            return
+        raise RuntimeError(
+            f"La Base de Datos está en la revisión '{current or 'sin migrar'}' (esperada: '{head}'). "
+            "No se ejecuta DDL automático en corrida. Ejecuta 'python main.py init-db' "
+            "(o 'python main.py reset-db --force' en pre-producción) para actualizar el esquema."
+        )
+
     eng = get_engine()
     insp = inspect(eng)
     existing = {t.lower() for t in insp.get_table_names()}
-    if any(name.lower() not in existing for name in Base.metadata.tables):
-        ensure_all_tables_exist()
+    missing = [name for name in Base.metadata.tables if name.lower() not in existing]
+    if missing:
+        if allow_auto:
+            ensure_all_tables_exist()
+            return
+        raise RuntimeError(
+            f"Faltan tablas requeridas en BD ({missing}) aunque la revisión es '{current}'. "
+            "Ejecuta 'python main.py init-db' o 'python main.py reset-db --force'."
+        )
 
 
-def truncate_all_tables(reset_state: bool = True) -> list[str]:
+def truncate_all_tables(reset_state: bool = True, allow_closed: bool = False) -> list[str]:
     from sqlalchemy import inspect, text
     eng = get_engine()
+    _assert_destructive_db_allowed("clean-db", allow_closed=allow_closed, eng=eng)
     is_sqlite = eng.dialect.name == "sqlite"
     cleared = []
     with eng.begin() as conn:
@@ -169,9 +223,10 @@ def truncate_all_tables(reset_state: bool = True) -> list[str]:
     return cleared
 
 
-def drop_all_tables(reset_state: bool = True) -> list[str]:
+def drop_all_tables(reset_state: bool = True, allow_closed: bool = False) -> list[str]:
     from sqlalchemy import inspect, text
     eng = get_engine()
+    _assert_destructive_db_allowed("clean-db --drop / reset-db", allow_closed=allow_closed, eng=eng)
     is_sqlite = eng.dialect.name == "sqlite"
     dropped = []
     with eng.begin() as conn:
@@ -200,8 +255,8 @@ def drop_all_tables(reset_state: bool = True) -> list[str]:
     return dropped
 
 
-def reset_db_from_scratch(reset_state: bool = True) -> dict[str, object]:
-    dropped = drop_all_tables(reset_state=reset_state)
+def reset_db_from_scratch(reset_state: bool = True, allow_closed: bool = False) -> dict[str, object]:
+    dropped = drop_all_tables(reset_state=reset_state, allow_closed=allow_closed)
     upgrade_db(reset_alembic=False)
     return {
         "dropped_tables": dropped,

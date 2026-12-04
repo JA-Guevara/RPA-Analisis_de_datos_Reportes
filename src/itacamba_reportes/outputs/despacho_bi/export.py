@@ -59,6 +59,11 @@ def get_despacho_bi_dataframe(
     with active_eng.connect() as conn:
         df = pd.read_sql(text(query), conn, params=params)
 
+    if "tipo_venta" in df.columns:
+        mask_ag = df["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
+        if mask_ag.any():
+            df.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
+
     mapped = map_export_columns(df, DESPACHO_BI_MAPPING)
     logger.info(
         "DESPACHO BI (%s) generado para exportación con %d filas x %d columnas (esperadas: %d)",

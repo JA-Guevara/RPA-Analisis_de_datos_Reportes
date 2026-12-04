@@ -81,22 +81,38 @@ def _insert_ventas_bi_sql(
     )
 
 
-def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = False) -> int:
+def transform_ventas_bi_month(
+    force_rebuild: bool = False,
+    is_closure: bool = False,
+    target_month: tuple[int, int] | None = None,
+) -> int:
     _ = force_rebuild
     t0 = perf_counter()
     logger.info("Actualizando VENTAS BI en tabla acumulativa int_ventas_bi (solo mes activo)...")
     active_eng = engine if isinstance(engine, Engine) else get_engine()
 
-    period = _infer_gd20_period(active_eng)
-    if period is None:
-        with active_eng.connect() as conn:
-            cnt = conn.execute(text("SELECT COUNT(*) FROM [int_gd20]")).scalar() or 0
-        if int(cnt) == 0:
-            logger.warning("int_gd20 esta vacio, nada que cargar en int_ventas_bi")
-            return 0
-        raise ValueError("int_gd20 tiene registros sin periodo valido (anio/mes) para cargar int_ventas_bi.")
+    if target_month is not None:
+        target_anio, target_mes = int(target_month[0]), int(target_month[1])
+        dominant = _infer_gd20_period(active_eng)
+        if dominant is not None and dominant != (target_anio, target_mes):
+            logger.warning(
+                "VENTAS BI: int_gd20 domina %04d-%02d pero el período objetivo del ciclo es %04d-%02d.",
+                dominant[0],
+                dominant[1],
+                target_anio,
+                target_mes,
+            )
+    else:
+        period = _infer_gd20_period(active_eng)
+        if period is None:
+            with active_eng.connect() as conn:
+                cnt = conn.execute(text("SELECT COUNT(*) FROM [int_gd20]")).scalar() or 0
+            if int(cnt) == 0:
+                logger.warning("int_gd20 esta vacio, nada que cargar en int_ventas_bi")
+                return 0
+            raise ValueError("int_gd20 tiene registros sin periodo valido (anio/mes) para cargar int_ventas_bi.")
+        target_anio, target_mes = period
 
-    target_anio, target_mes = period
     with active_eng.connect() as conn:
         distinct_periods = [
             (int(r[0]), int(r[1]))
@@ -107,7 +123,7 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
         other_periods = [(y, m) for (y, m) in distinct_periods if (y, m) != (target_anio, target_mes)]
         if other_periods:
             logger.warning(
-                "int_gd20 contiene múltiples períodos (%s); se procesará solo el mes dominante %04d-%02d.",
+                "int_gd20 contiene múltiples períodos (%s); se procesará solo el mes objetivo %04d-%02d.",
                 ", ".join(f"{y:04d}-{m:02d}" for y, m in distinct_periods),
                 target_anio,
                 target_mes,
@@ -116,7 +132,8 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
             text(
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(volumen_toneladas), 0), "
-                "COALESCE(SUM(ingreso_bruto), 0) "
+                "COALESCE(SUM(ingreso_bruto), 0), "
+                "SUM(CASE WHEN canal = 'OTROS' OR vendedor = '0' OR equipo = 'No encontrado' THEN 1 ELSE 0 END) "
                 "FROM [int_gd20] WHERE anio = :y AND mes = :m"
             ),
             {"y": target_anio, "m": target_mes},
@@ -129,6 +146,14 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
 
     tot_vol = float(stats[1] or 0.0) if stats else 0.0
     tot_ing = float(stats[2] or 0.0) if stats else 0.0
+    fallback_cnt = int(stats[3] or 0) if stats and len(stats) > 3 else 0
+    if fallback_cnt > 0:
+        logger.warning(
+            "VENTAS BI (%04d-%02d): %d fila(s) con campos sin homologar (canal=OTROS / vendedor=0 / equipo=No encontrado).",
+            target_anio,
+            target_mes,
+            fallback_cnt,
+        )
 
     # Verifica candado CLOSED y ejecuta reemplazo + promocion + metricas dentro de la misma transaccion
     ensure_period_writable(target_anio, target_mes, eng=active_eng)

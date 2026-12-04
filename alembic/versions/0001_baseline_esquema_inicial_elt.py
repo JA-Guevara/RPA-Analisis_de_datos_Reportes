@@ -352,6 +352,63 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_int_ref_ruta_codigo_ruta'), 'int_ref_ruta', ['codigo_ruta'], unique=False)
+    op.create_table('int_ref_traslado',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('centro_proveedor', sa.String(length=20), nullable=True),
+    sa.Column('codigo_destinatario', sa.BigInteger(), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_traslado_centro_proveedor'), 'int_ref_traslado', ['centro_proveedor'], unique=False)
+    op.create_index(op.f('ix_int_ref_traslado_codigo_destinatario'), 'int_ref_traslado', ['codigo_destinatario'], unique=False)
+    op.create_table('int_ref_renombre_material',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('descripcion_sap', sa.String(length=200), nullable=True),
+    sa.Column('descripcion_reporte', sa.String(length=200), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_renombre_material_descripcion_sap'), 'int_ref_renombre_material', ['descripcion_sap'], unique=False)
+    op.create_table('int_ref_producto_despacho_mes',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('producto', sa.String(length=200), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_producto_despacho_mes_producto'), 'int_ref_producto_despacho_mes', ['producto'], unique=False)
+    op.create_table('int_ref_donacion',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('nombre_cliente', sa.String(length=200), nullable=True),
+    sa.Column('valor', sa.String(length=50), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_donacion_nombre_cliente'), 'int_ref_donacion', ['nombre_cliente'], unique=False)
+    op.create_table('int_ref_vendedor_fijo',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('codigo_cliente', sa.BigInteger(), nullable=True),
+    sa.Column('departamento', sa.String(length=100), nullable=True),
+    sa.Column('vendedor', sa.String(length=150), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_vendedor_fijo_codigo_cliente'), 'int_ref_vendedor_fijo', ['codigo_cliente'], unique=False)
+    op.create_index(op.f('ix_int_ref_vendedor_fijo_departamento'), 'int_ref_vendedor_fijo', ['departamento'], unique=False)
+    op.create_table('int_ref_parametro',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('parametro', sa.String(length=100), nullable=True),
+    sa.Column('valor', sa.String(length=200), nullable=True),
+    sa.Column('descripcion', sa.String(length=300), nullable=True),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_int_ref_parametro_parametro'), 'int_ref_parametro', ['parametro'], unique=False)
     op.create_table('int_ventas_bi',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('ejercicio', sa.Integer(), nullable=True),
@@ -665,6 +722,20 @@ def downgrade() -> None:
     op.drop_table('int_ventas_bi')
     op.drop_index(op.f('ix_int_ref_semana_dia'), table_name='int_ref_semana')
     op.drop_table('int_ref_semana')
+    op.drop_index(op.f('ix_int_ref_parametro_parametro'), table_name='int_ref_parametro')
+    op.drop_table('int_ref_parametro')
+    op.drop_index(op.f('ix_int_ref_vendedor_fijo_departamento'), table_name='int_ref_vendedor_fijo')
+    op.drop_index(op.f('ix_int_ref_vendedor_fijo_codigo_cliente'), table_name='int_ref_vendedor_fijo')
+    op.drop_table('int_ref_vendedor_fijo')
+    op.drop_index(op.f('ix_int_ref_donacion_nombre_cliente'), table_name='int_ref_donacion')
+    op.drop_table('int_ref_donacion')
+    op.drop_index(op.f('ix_int_ref_producto_despacho_mes_producto'), table_name='int_ref_producto_despacho_mes')
+    op.drop_table('int_ref_producto_despacho_mes')
+    op.drop_index(op.f('ix_int_ref_renombre_material_descripcion_sap'), table_name='int_ref_renombre_material')
+    op.drop_table('int_ref_renombre_material')
+    op.drop_index(op.f('ix_int_ref_traslado_codigo_destinatario'), table_name='int_ref_traslado')
+    op.drop_index(op.f('ix_int_ref_traslado_centro_proveedor'), table_name='int_ref_traslado')
+    op.drop_table('int_ref_traslado')
     op.drop_index(op.f('ix_int_ref_ruta_codigo_ruta'), table_name='int_ref_ruta')
     op.drop_table('int_ref_ruta')
     op.drop_index(op.f('ix_int_ref_material_codigo'), table_name='int_ref_material')

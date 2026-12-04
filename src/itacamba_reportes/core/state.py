@@ -146,8 +146,8 @@ def save_file_signature(key: str, file_path: Path) -> None:
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("No se pudo limpiar archivo temporal '%s': %s", tmp_path.name, exc)
 
 
 def clear_pipeline_state() -> None:

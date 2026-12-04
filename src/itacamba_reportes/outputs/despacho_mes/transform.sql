@@ -129,30 +129,25 @@ SELECT
     u.rf_ajustado_im,
     
     -- PROYECCIÓN: Real hasta ayer + RF ajustado desde hoy (cálculo fila por fila idéntico a Power Query en basepanel.xlsm)
-    CASE WHEN u.dia < /* DIA_CORTE */ THEN u.despacho_t ELSE u.rf_ajustado_im END AS proyeccion,
+    CASE WHEN u.dia < :dia_corte THEN u.despacho_t ELSE u.rf_ajustado_im END AS proyeccion,
 
     COALESCE(c.nombre_cliente, 'Prospecto') AS nombre_cliente,
     COALESCE(c.vendedor, 'Prospecto') AS vendedor,
-    COALESCE(cen_tipo.tipo, 'VENTA DIRECTA') AS tipo_venta,
+    CASE
+        WHEN UPPER(COALESCE(cen_tipo.tipo, '')) LIKE '%AGENCIA%' THEN 'VENTA INDIRECTA'
+        ELSE COALESCE(cen_tipo.tipo, 'VENTA DIRECTA')
+    END AS tipo_venta,
     COALESCE(alm_can.canal, 'OTROS') AS canal,
     COALESCE(sem.semana, 'SEMANA ' + CAST(((u.dia - 1) / 7 + 1) AS VARCHAR(10))) AS semana2
 
 FROM union_base u
+INNER JOIN (
+    SELECT DISTINCT UPPER(LTRIM(RTRIM(producto))) AS key_producto
+    FROM [int_ref_producto_despacho_mes]
+    WHERE producto IS NOT NULL AND LTRIM(RTRIM(producto)) <> ''
+) pm ON pm.key_producto = UPPER(LTRIM(RTRIM(u.producto)))
 LEFT JOIN [int_cartera] c ON c.cliente = u.codigo_cliente
 LEFT JOIN ref_cen_tipo cen_tipo ON cen_tipo.codigo_sap_cliente = u.codigo_cliente AND cen_tipo.rn = 1
 LEFT JOIN ref_alm_seg alm_seg ON alm_seg.key_desc = UPPER(LTRIM(RTRIM(c.attribute_10))) AND alm_seg.rn = 1
 LEFT JOIN ref_alm_can alm_can ON alm_can.key_seg = UPPER(LTRIM(RTRIM(alm_seg.segmento))) AND alm_can.rn = 1
-LEFT JOIN ref_sem sem ON sem.dia = u.dia AND sem.rn = 1
-WHERE u.producto IN (
-    'CEMENTO IM-40 (BIG-BAG )',
-    'CEMENTO IM-40 (BOLSAS 50KG.)',
-    'CEMENTO IM-40 (GRANEL TN.)',
-    'CEMENTO PORTLAND IF-30 50 KG',
-    'CEMENTO PORTLAND IF-30 BIG BAG',
-    'CEMENTO PORTLAND IF-30 GRANEL',
-    'CEMENTO PORTLAND IF-40 50 KG',
-    'CEMENTO PORTLAND IF-40 50 KG-MQL',
-    'CEMENTO PORTLAND IP-30 PRO 50 KG-MQL',
-    'CEMENTO PORTLAND TIPO CPII-C40 BIG BAG'
-)
-;
+LEFT JOIN ref_sem sem ON sem.dia = u.dia AND sem.rn = 1;

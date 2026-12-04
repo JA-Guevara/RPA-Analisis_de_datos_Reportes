@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import urllib.parse
 from contextlib import contextmanager
@@ -128,8 +129,94 @@ def set_engine(eng: Engine | None) -> None:
     if old_engine is not None and old_engine is not eng:
         try:
             old_engine.dispose()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Error liberando engine anterior: %s", exc)
+
+
+_PARAM_TOKEN_RE = re.compile(r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _split_sql_statements(sql_script: str) -> list[str]:
+    statements: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    n = len(sql_script)
+    while i < n:
+        ch = sql_script[i]
+        nxt = sql_script[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+            elif ch == "'":
+                in_single = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            buf.append(ch)
+            buf.append(nxt)
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            buf.append(ch)
+            buf.append(nxt)
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            buf.append(ch)
+            in_single = True
+            i += 1
+            continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def execute_sql_script(conn: Any, sql_script: str, params: dict[str, Any] | None = None) -> None:
+    bind_params = params or {}
+    for stmt in _split_sql_statements(sql_script):
+        if bind_params:
+            used_keys = set(_PARAM_TOKEN_RE.findall(stmt))
+            stmt_params = {k: v for k, v in bind_params.items() if k in used_keys}
+        else:
+            stmt_params = {}
+        if stmt_params:
+            conn.execute(text(stmt), stmt_params)
+        else:
+            conn.execute(text(stmt))
 
 
 class _LazyEngine:

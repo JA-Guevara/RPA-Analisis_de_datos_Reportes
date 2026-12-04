@@ -12,6 +12,8 @@ if src_path not in sys.path:
 from itacamba_reportes.core.db.schema import ensure_schema_current, upgrade_db
 from itacamba_reportes.core.orchestrator import (
     download_all_sap_inputs,
+    resolve_effective_target_month,
+    resolve_reference_date,
     resolve_sap_period_bounds,
     run_elt_cycle,
     verify_db_connection_and_schema,
@@ -134,8 +136,8 @@ def _notify_cli_error_safe(stage: str, error_message: str) -> None:
     try:
         from itacamba_reportes.core.notifications import notify_error_alert_from_env
         notify_error_alert_from_env(stage=stage, error_message=error_message)
-    except Exception:
-        pass
+    except Exception as mail_exc:
+        logger.warning("No se pudo despachar alerta de error CLI (%s): %s", stage, mail_exc)
 
 
 def run_all(
@@ -151,6 +153,12 @@ def run_all(
     logger.info("==================================================")
     logger.info("=== EJECUCIÓN GENERAL DE TODOS LOS PIPELINES   ===")
     logger.info("==================================================")
+    target_month = resolve_effective_target_month(
+        corte_fecha=corte_fecha,
+        is_fin_de_mes=is_fin_de_mes,
+        incluir_hasta=incluir_hasta,
+    )
+    ref_date = resolve_reference_date(corte_fecha=corte_fecha)
 
     def _step1_db_and_sap() -> None:
         verify_db_connection_and_schema()
@@ -178,9 +186,17 @@ def run_all(
         q_kw: dict[str, object] = {}
         if incluir_hasta:
             q_kw["incluir_hasta"] = incluir_hasta
+        if target_month is not None:
+            q_kw["target_month"] = target_month
         run_query(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, force=force, **q_kw)  # type: ignore[arg-type]
-        run_despacho_bi(do_export=False, is_closure=is_fin_de_mes)
-        run_despacho_mes(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, do_export=False, **q_kw)  # type: ignore[arg-type]
+        dbi_kw: dict[str, object] = {"do_export": False, "is_closure": is_fin_de_mes}
+        if target_month is not None:
+            dbi_kw["target_month"] = target_month
+        run_despacho_bi(**dbi_kw)  # type: ignore[arg-type]
+        dmes_kw: dict[str, object] = {}
+        if incluir_hasta:
+            dmes_kw["incluir_hasta"] = incluir_hasta
+        run_despacho_mes(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, do_export=False, **dmes_kw)  # type: ignore[arg-type]
 
     def _step5_gd20() -> None:
         g_kw: dict[str, object] = {}
@@ -189,7 +205,10 @@ def run_all(
         if incluir_hasta:
             g_kw["incluir_hasta"] = incluir_hasta
         run_gd20(is_fin_de_mes=is_fin_de_mes, corte_fecha=corte_fecha, force=force, **g_kw)  # type: ignore[arg-type]
-        run_ventas_bi(do_export=False, is_closure=is_fin_de_mes)
+        vbi_kw: dict[str, object] = {"do_export": False, "is_closure": is_fin_de_mes}
+        if target_month is not None:
+            vbi_kw["target_month"] = target_month
+        run_ventas_bi(**vbi_kw)  # type: ignore[arg-type]
 
     def _step6_exports() -> None:
         exp_kw: dict[str, object] = {}
@@ -213,6 +232,7 @@ def run_all(
         steps,  # type: ignore[arg-type]
         on_step_error=lambda _n, name, _el, exc: failed_stage.append((name, exc)),
         is_closure=is_fin_de_mes,
+        reference_date=ref_date,
     )
     if not ok:
         if failed_stage:
@@ -284,10 +304,12 @@ def main(argv: list[str] | None = None) -> int:
     p_clean = subparsers.add_parser("clean-db", help="Limpia/vacia todas las tablas de la base de datos y resetea firmas de estado.")
     p_clean.add_argument("--force", "-y", action="store_true", help="Omite la confirmación interactiva.")
     p_clean.add_argument("--drop", action="store_true", help="Elimina las tablas por completo (DROP) en lugar de solo vaciarlas (TRUNCATE/DELETE).")
+    p_clean.add_argument("--allow-closed", action="store_true", help="Permite ejecutar aunque existan períodos CERRADOS (CLOSED) en etl_period_control.")
     p_init = subparsers.add_parser("init-db", help="Aplica las migraciones Alembic pendientes y asegura todas las tablas.")
     p_init.add_argument("--reset-alembic", action="store_true", help="Reinicia tabla de versiones de Alembic para forzar ejecución limpia.")
     p_reset = subparsers.add_parser("reset-db", help="Elimina todas las tablas y recrea el esquema completo desde cero (migración base).")
     p_reset.add_argument("--force", "-y", action="store_true", help="Omite la confirmación interactiva.")
+    p_reset.add_argument("--allow-closed", action="store_true", help="Permite ejecutar aunque existan períodos CERRADOS (CLOSED) en etl_period_control.")
     p_ref = subparsers.add_parser("run-referencias", help="Pipeline REFERENCIAS -> tablas int_ref_*.")
     p_ref.add_argument("--force", action="store_true", help="Fuerza re-ingesta ignorando cache.")
     p_cartera = subparsers.add_parser("run-cartera", help="Pipeline CARTERA -> stg_cartera + int_cartera.")
@@ -501,17 +523,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "reset-db":
             from itacamba_reportes.core.db.schema import reset_db_from_scratch
+            allow_closed = bool(getattr(args, "allow_closed", False))
             if not getattr(args, "force", False):
                 confirm = input("ADVERTENCIA: Se ELIMINARAN todas las tablas y se recreará la BD desde cero. ¿Continuar? (s/N): ").strip().lower()
                 if confirm not in ("s", "si", "y", "yes"):
                     logger.info("Operación cancelada por el usuario.")
                     return 0
-            res = reset_db_from_scratch(reset_state=True)
+            res = reset_db_from_scratch(reset_state=True, allow_closed=allow_closed)
             logger.info("Base de datos recreada desde cero (%s): %d tablas previas eliminadas.", res["revision"], len(res["dropped_tables"]))  # type: ignore[arg-type]
             return 0
 
         if args.command == "clean-db":
             from itacamba_reportes.core.db.schema import truncate_all_tables, drop_all_tables
+            allow_closed = bool(getattr(args, "allow_closed", False))
             if not getattr(args, "force", False):
                 accion = "ELIMINAR" if getattr(args, "drop", False) else "VACIAR"
                 confirm = input(f"ADVERTENCIA: Se van a {accion} todas las tablas en la Base de Datos. ¿Continuar? (s/N): ").strip().lower()
@@ -519,10 +543,10 @@ def main(argv: list[str] | None = None) -> int:
                     logger.info("Operación cancelada por el usuario.")
                     return 0
             if getattr(args, "drop", False):
-                dropped = drop_all_tables(reset_state=True)
+                dropped = drop_all_tables(reset_state=True, allow_closed=allow_closed)
                 logger.info("Base de datos reseteada: %d tablas eliminadas.", len(dropped))
             else:
-                cleared = truncate_all_tables(reset_state=True)
+                cleared = truncate_all_tables(reset_state=True, allow_closed=allow_closed)
                 logger.info("Base de datos limpiada: %d tablas vaciadas.", len(cleared))
             return 0
 

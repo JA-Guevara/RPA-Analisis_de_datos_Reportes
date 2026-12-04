@@ -33,8 +33,8 @@ def export_despacho_mes(
             c_dt = date.fromisoformat(str(corte_fecha)[:10]) if isinstance(corte_fecha, str) else corte_fecha
             eff_dt = c_dt if (incluir_hasta or is_fin_de_mes) else (c_dt - timedelta(days=1))
             rep_month, rep_year = int(eff_dt.month), int(eff_dt.year)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("corte_fecha inválido al exportar DESPACHO MES (%r): %s", corte_fecha, exc)
 
     if rep_month is None or rep_year is None:
         # Detectar el mes y año real del lote de datos procesados (int_query o int_gd20)
@@ -48,7 +48,8 @@ def export_despacho_mes(
                 row = row_q or row_g
                 rep_month = int(row[0]) if row and row[0] else datetime.now().month
                 rep_year = int(row[1]) if row and row[1] else datetime.now().year
-            except Exception:
+            except Exception as exc:
+                logger.warning("No se pudo inferir período de DESPACHO MES desde BD (%s); usando mes calendario actual.", exc)
                 rep_month = datetime.now().month
                 rep_year = datetime.now().year
 

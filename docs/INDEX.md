@@ -6,17 +6,17 @@ Bot que reemplaza el proceso manual del `basepanel.xlsm`: lee los Excel que se d
 
 | Excel que entra | Módulo | Tablas que escribe | Lo usan |
 |---|---|---|---|
-| REFERENCIAS.xlsx (área) | `referencias/` | `int_ref_almacen`, `int_ref_centro`, `int_ref_equipo`, `int_ref_material`, `int_ref_localidad`, `int_ref_semana` | gd20, despacho_bi, despacho_mes |
+| REFERENCIAS.xlsx (área, 13 hojas) | `referencias/` | `int_ref_almacen`, `int_ref_centro`, `int_ref_equipo`, `int_ref_material`, `int_ref_localidad`, `int_ref_semana`, `int_ref_ruta`, `int_ref_traslado`, `int_ref_renombre_material`, `int_ref_producto_despacho_mes`, `int_ref_donacion`, `int_ref_vendedor_fijo`, `int_ref_parametro` | cartera, query, gd20, despacho_bi, despacho_mes |
 | CARTERA*.xlsx (correo automático) | `cartera/` | `stg_cartera`, `int_cartera` | gd20, despacho_bi, despacho_mes |
 | GD20*.xlsx (SAP GD20) | `gd20/` | `stg_gd20`, `int_gd20` | ventas_bi |
-| QUERY*.xlsx (SAP ZBCS) | `query/` | `stg_query`, `int_query` | gd20 (centro y zona), despacho_bi |
-| PROYECCION-SEMANAL.xlsx (área) | `proyeccion/` | pendiente | despacho_mes |
+| QUERY*.xlsx (SAP ZVCSD381) | `query/` | `stg_query`, `int_query` | despacho_bi, despacho_mes |
+| PROYECCION-SEMANAL.xlsx (área) | `proyeccion/` | `stg_proyeccion` | despacho_mes |
 
 | Reporte que sale | Módulo | Combina | Tabla | Excel exportado |
 |---|---|---|---|---|
-| VENTAS BI | `ventas_bi/` | `int_gd20` + histórico | `int_ventas_bi` | `VENTAS_BI_<fecha>.xlsx` |
-| DESPACHO BI | `despacho_bi/` | `int_query` + referencias + cartera | `int_despacho_bi` | `DESPACHO_BI_<fecha>.xlsx` |
-| DESPACHO MES | `despacho_mes/` | `int_despacho_bi` (+ proyección, pendiente) | `int_despacho_mes` | `DESPACHO_MES_<fecha>.xlsx` |
+| VENTAS BI | `ventas_bi/` | `int_gd20` + histórico | `int_ventas_bi` | `VENTAS.xlsx` (hoja `VENTAS BI`) y `HISTORIAL VENTAS.xlsx` (cierre) |
+| DESPACHO BI | `despacho_bi/` | `int_query` + referencias + cartera + histórico | `int_despacho_bi` | `VENTAS.xlsx` (hoja `DESPACHOS BI`) y `HISTORIAL VENTAS.xlsx` (cierre) |
+| DESPACHO MES | `despacho_mes/` | `int_query` + `stg_proyeccion` + referencias + cartera | `int_despacho_mes` | `DESPACHO_MES.xlsx` |
 
 ## Proceso
 
@@ -98,17 +98,19 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 
 | Comando | Acción Ejecutada |
 |---|---|
-| `python main.py run-referencias` | Ingesta de los 6 catálogos a `int_ref_*` |
-| `python main.py run-cartera` | Ingesta de cartera y macro `ModificarDonaciones` a `int_cartera` |
-| `python main.py run-query` | Ingesta de ZBCS y filtrado del mes a `int_query` |
+| `python main.py run-referencias` | Ingesta atómica de las 13 hojas de REFERENCIAS a `int_ref_*` |
+| `python main.py run-cartera` | Ingesta de cartera y macro `ModificarDonaciones` (`int_ref_donacion`) a `int_cartera` |
+| `python main.py run-query` | Ingesta de ZVCSD381 y filtrado del mes a `int_query` |
 | `python main.py run-proyeccion` | Ingesta de metas RF ajustado a `stg_proyeccion` |
 | `python main.py run-gd20 [--fin-de-mes]` | Ingesta y transformación de GD20 |
 | `python main.py run-ventas-bi` | Actualización del mes activo en tabla acumulativa `int_ventas_bi` |
 | `python main.py run-despacho-bi` | Actualización del mes activo en tabla acumulativa `int_despacho_bi` |
 | `python main.py run-despacho-mes` | Resumen mensual Real + Proyección y exportación de `DESPACHO_MES.xlsx` |
-| `python main.py run-all [--fin-de-mes]` | Ejecución integral secuencial de todos los pipelines |
+| `python main.py run-all [--fin-de-mes] [--con-sap]` | Ejecución integral secuencial con bloqueo exclusivo (`sp_getapplock` + lock local) |
 | `python main.py download-sap -t <tx> ...` | Descarga parametrizada de reportes desde SAP GUI (RPA) |
-| `python main.py init-db` | Aplica las migraciones Alembic pendientes (`alembic upgrade head`). Los demás comandos se niegan a correr si la BD no está en la última versión |
+| `python main.py init-db` | Aplica las migraciones Alembic pendientes (`alembic upgrade head`). Los demás comandos verifican la revisión y fallan sin DDL automático si la BD está desactualizada (`SCHEMA_AUTO_MIGRATE=false`) |
+| `python main.py clean-db [--drop] [--allow-closed]` | Vacía o elimina tablas (bloqueado si existen meses `CLOSED` salvo `--allow-closed`) |
+| `python main.py reset-db [--allow-closed]` | Recreación limpia de esquema desde `0001_baseline` (bloqueado si existen meses `CLOSED` salvo `--allow-closed`) |
 
 ## Convenciones
 
@@ -129,7 +131,14 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 | `SalesTeamRefModel` | `int_ref_equipo` |
 | `LocalityRefModel` | `int_ref_localidad` |
 | `MaterialRefModel` | `int_ref_material` |
+| `ParameterRefModel` | `int_ref_parametro` |
+| `DonationRefModel` | `int_ref_donacion` |
+| `TransferRefModel` | `int_ref_traslado` |
+| `MaterialRenameRefModel` | `int_ref_renombre_material` |
+| `DispatchMonthProductRefModel` | `int_ref_producto_despacho_mes` |
+| `FixedSellerRefModel` | `int_ref_vendedor_fijo` |
 | `WeekRefModel` | `int_ref_semana` |
+| `RouteRefModel` | `int_ref_ruta` |
 | `CustomerStgModel` / `CustomerIntModel` | `stg_cartera` / `int_cartera` |
 | `Gd20StgModel` / `Gd20IntModel` | `stg_gd20` / `int_gd20` |
 | `QueryStgModel` / `QueryIntModel` | `stg_query` / `int_query` |
@@ -147,6 +156,8 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 5. `python main.py init-db` para crear o actualizar el esquema con Alembic, y `alembic check` para confirmar que no hay diferencias con los modelos (ver `alembic/README`).
 
 ## Historial de cambios
+
+- **Alineación histórica y actual (`04-12-2026`)**: la tabla `int_ref_*` ingiere las 13 hojas reales de `REFERENCIAS.xlsx`; `ensure_schema_current()` solo valida sin DDL automático por defecto (`init-db` / `reset-db`), `run_elt_cycle` usa `sp_getapplock` + bloqueo local, `clean-db`/`reset-db` protegen períodos `CLOSED`, y `period_control` soporta `DIAS_GRACIA_CIERRE`.
 
 | Fecha | Cambio | Motivo |
 |---|---|---|

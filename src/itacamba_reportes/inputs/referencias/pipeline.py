@@ -18,6 +18,12 @@ REFERENCIAS_TABLES: tuple[str, ...] = (
     "int_ref_localidad",
     "int_ref_semana",
     "int_ref_ruta",
+    "int_ref_traslado",
+    "int_ref_renombre_material",
+    "int_ref_producto_despacho_mes",
+    "int_ref_donacion",
+    "int_ref_vendedor_fijo",
+    "int_ref_parametro",
 )
 
 

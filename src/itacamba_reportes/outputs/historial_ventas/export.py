@@ -98,6 +98,20 @@ def export_historial_ventas(
         out_dir = cfg_dir
         out_name = file_name or cfg_name
 
+    existing_target = out_dir / f"{Path(out_name).stem}.xlsx"
+    if existing_target.exists():
+        try:
+            existing_sheets = list_excel_sheets(existing_target)
+            unmanaged = [s for s in existing_sheets if s not in ("VENTAS", "DESPACHOS")]
+            if unmanaged:
+                logger.warning(
+                    "HISTORIAL VENTAS: '%s' contiene hoja(s) externa(s) no gestionadas por el bot %s que no se regeneran al sobrescribir.",
+                    existing_target.name,
+                    unmanaged,
+                )
+        except Exception as exc:
+            logger.debug("No se pudieron inspeccionar hojas previas de '%s': %s", existing_target.name, exc)
+
     exporter = ExcelReportExporter(out_dir)
     return exporter.export_multi_sheet(
         sheets={

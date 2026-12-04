@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
@@ -19,6 +19,19 @@ TECHNICAL_COLUMNS = frozenset({
     "updated_at",
 })
 EXCEL_MAX_DATA_ROWS = 1_048_575
+EXCEL_WARNING_ROWS = int(EXCEL_MAX_DATA_ROWS * 0.80)
+
+
+def _warn_if_near_excel_limit(sheet_name: str, row_count: int) -> None:
+    if row_count >= EXCEL_WARNING_ROWS:
+        pct = (row_count / EXCEL_MAX_DATA_ROWS) * 100.0
+        logger.warning(
+            "ALERTA CAPACIDAD EXCEL: la hoja '%s' tiene %d filas (%.1f%% del límite de %d).",
+            sheet_name,
+            row_count,
+            pct,
+            EXCEL_MAX_DATA_ROWS,
+        )
 
 
 def _excel_writer_kwargs(engine: str) -> dict:
@@ -55,8 +68,8 @@ def _atomic_write_target(target: Path, write_fn) -> None:
         if tmp_target.exists():
             try:
                 tmp_target.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("No se pudo eliminar temporal de exportacion '%s': %s", tmp_target.name, exc)
 
 
 class ExcelReportExporter:
@@ -129,6 +142,7 @@ class ExcelReportExporter:
         for sname, df in sheets.items():
             if len(df) > EXCEL_MAX_DATA_ROWS:
                 raise ValueError(f"La hoja '{sname}' supera el límite de Excel ({len(df)} filas > {EXCEL_MAX_DATA_ROWS}).")
+            _warn_if_near_excel_limit(sname, len(df))
         with pd.ExcelWriter(target, engine=engine, engine_kwargs=_excel_writer_kwargs(engine)) as writer:
             for sname, df in sheets.items():
                 df.to_excel(writer, index=False, sheet_name=sname)
@@ -143,6 +157,7 @@ class ExcelReportExporter:
     ) -> None:
         if len(df) > EXCEL_MAX_DATA_ROWS:
             raise ValueError(f"El reporte supera el límite de Excel ({len(df)} filas > {EXCEL_MAX_DATA_ROWS}).")
+        _warn_if_near_excel_limit("Data", len(df))
         with pd.ExcelWriter(target, engine=engine, engine_kwargs=_excel_writer_kwargs(engine)) as writer:
             df.to_excel(writer, index=False, sheet_name="Data")
             if include_control_sheet and control_info:

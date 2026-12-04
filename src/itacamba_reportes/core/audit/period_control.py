@@ -496,6 +496,30 @@ def _get_active_period_on_conn(conn: Any, has_period_ctrl: bool) -> tuple[int, i
     return None
 
 
+def resolve_grace_days(
+    *,
+    conn: Any | None = None,
+    eng: Engine | None = None,
+    grace_days: int | None = None,
+) -> int:
+    if grace_days is not None:
+        return max(0, int(grace_days))
+    from itacamba_reportes.core.settings import EnvConfig
+    from itacamba_reportes.inputs.referencias.ingest import get_ref_parametro
+
+    param_val = get_ref_parametro("DIAS_GRACIA_CIERRE", conn=conn, eng=eng)
+    if param_val is not None:
+        try:
+            return max(0, int(float(param_val.replace(",", "."))))
+        except ValueError:
+            logger.warning("Parámetro DIAS_GRACIA_CIERRE inválido (%r); usando configuración de entorno.", param_val)
+    return max(0, int(getattr(EnvConfig, "DIAS_GRACIA_CIERRE", 0) or 0))
+
+
+def _previous_month(anio: int, mes: int) -> tuple[int, int]:
+    return (int(anio) - 1, 12) if int(mes) == 1 else (int(anio), int(mes) - 1)
+
+
 def _prepare_period_transition_on_conn(
     conn: Any,
     target_anio: int,
@@ -504,6 +528,8 @@ def _prepare_period_transition_on_conn(
     is_closure: bool = False,
     defer_close_previous: bool = False,
     defer_historial_mark: bool = False,
+    grace_days: int | None = None,
+    reference_date: date | None = None,
 ) -> list[tuple[int, int]]:
     insp = inspect(conn)
     has_int_ventas = insp.has_table("int_ventas_bi")
@@ -514,6 +540,11 @@ def _prepare_period_transition_on_conn(
 
     promoted_list: list[tuple[int, int]] = []
     target_key = (int(target_anio), int(target_mes))
+    eff_grace = 0 if is_closure else resolve_grace_days(conn=conn, grace_days=grace_days)
+    ref_dt = reference_date or date.today()
+    grace_open_prev: tuple[int, int] | None = None
+    if eff_grace > 0 and (ref_dt.year, ref_dt.month) == target_key and ref_dt.day <= eff_grace:
+        grace_open_prev = _previous_month(target_anio, target_mes)
 
     if not defer_close_previous:
         candidate_periods: set[tuple[int, int]] = set()
@@ -540,6 +571,17 @@ def _prepare_period_transition_on_conn(
 
         for prev_y, prev_m in sorted(candidate_periods):
             if (prev_y, prev_m) >= target_key or (prev_y, prev_m) in closed_periods:
+                continue
+            if grace_open_prev is not None and (prev_y, prev_m) == grace_open_prev:
+                logger.info(
+                    "Período de gracia contable activo (día %d <= %d): %04d-%02d permanece OPEN junto a %04d-%02d.",
+                    ref_dt.day,
+                    eff_grace,
+                    prev_y,
+                    prev_m,
+                    target_anio,
+                    target_mes,
+                )
                 continue
             logger.info(
                 "Cambio de mes detectado (%04d-%02d -> %04d-%02d): sellando %04d-%02d como CLOSED sin tocar sus filas...",
@@ -585,6 +627,8 @@ def prepare_period_transition(
     conn: Any | None = None,
     defer_close_previous: bool | None = None,
     defer_historial_mark: bool = False,
+    grace_days: int | None = None,
+    reference_date: date | None = None,
 ) -> tuple[int, int] | None:
     # Protege meses cerrados y sella automaticamente meses abiertos previos al cambiar de mes
     should_defer = _is_cycle_deferred() if defer_close_previous is None else bool(defer_close_previous)
@@ -598,6 +642,8 @@ def prepare_period_transition(
             is_closure=is_closure,
             defer_close_previous=should_defer,
             defer_historial_mark=defer_historial_mark,
+            grace_days=grace_days,
+            reference_date=reference_date,
         )
     else:
         db_eng = eng or get_engine()
@@ -609,6 +655,8 @@ def prepare_period_transition(
                 is_closure=is_closure,
                 defer_close_previous=should_defer,
                 defer_historial_mark=True,
+                grace_days=grace_days,
+                reference_date=reference_date,
             )
         if not defer_historial_mark:
             for p in promoted:
@@ -621,6 +669,8 @@ def finalize_cycle_period_transitions(
     *,
     is_closure: bool = False,
     eng: Engine | None = None,
+    grace_days: int | None = None,
+    reference_date: date | None = None,
 ) -> tuple[int, int] | None:
     periods = list(getattr(_CYCLE_TLS, "periods", []) or [])
     if not periods:
@@ -646,6 +696,8 @@ def finalize_cycle_period_transitions(
             is_closure=is_closure,
             defer_close_previous=False,
             defer_historial_mark=True,
+            grace_days=grace_days,
+            reference_date=reference_date,
         )
         if active_target != seal_anchor:
             _upsert_period_control_row(

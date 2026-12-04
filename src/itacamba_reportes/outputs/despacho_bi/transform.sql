@@ -4,7 +4,7 @@
 -- ====================================================================
 
 -- 1. Limpiar únicamente el mes en curso antes de reinsertar el lote actualizado
-DELETE FROM [int_despacho_bi] WHERE anio = /* ANIO_CORTE */ AND mes = /* MES_CORTE */;
+DELETE FROM [int_despacho_bi] WHERE anio = :anio_corte AND mes = :mes_corte;
 
 -- 2. Insertar los despachos enriquecidos con cruces en BD
 WITH ref_cen AS (
@@ -54,6 +54,24 @@ ref_sem AS (
            ROW_NUMBER() OVER (PARTITION BY dia ORDER BY id) AS rn
     FROM [int_ref_semana]
     WHERE dia IS NOT NULL
+),
+ref_vf_exact AS (
+    SELECT codigo_cliente,
+           UPPER(LTRIM(RTRIM(departamento))) AS key_dpto,
+           vendedor,
+           ROW_NUMBER() OVER (PARTITION BY codigo_cliente, UPPER(LTRIM(RTRIM(departamento))) ORDER BY id) AS rn
+    FROM [int_ref_vendedor_fijo]
+    WHERE codigo_cliente IS NOT NULL
+      AND departamento IS NOT NULL
+      AND UPPER(LTRIM(RTRIM(departamento))) NOT IN ('(OTRO)', 'OTRO', '*')
+),
+ref_vf_default AS (
+    SELECT codigo_cliente,
+           vendedor,
+           ROW_NUMBER() OVER (PARTITION BY codigo_cliente ORDER BY id) AS rn
+    FROM [int_ref_vendedor_fijo]
+    WHERE codigo_cliente IS NOT NULL
+      AND UPPER(LTRIM(RTRIM(departamento))) IN ('(OTRO)', 'OTRO', '*')
 )
 INSERT INTO [int_despacho_bi] (
     centro_origen, ds_centro_origen, cod_material, material,
@@ -136,14 +154,10 @@ SELECT
         ELSE 'VENTA INDIRECTA' 
     END AS tipo_venta,
 
-    -- Vendedor: regla 5281728 (La Paz -> Vivian, Cbba -> Salustia) o Cartera
-    CASE 
-        WHEN calc_cli.codigo_cliente = 5281728 THEN
-            CASE 
-                WHEN UPPER(q.departamento) = 'LA PAZ' THEN 'VIVIAN JANETH ARZABE CALZADILLA'
-                WHEN UPPER(q.departamento) = 'COCHABAMBA' THEN 'SALUSTIA CONDORI VELA'
-                ELSE 'No encontrado'
-            END
+    -- Vendedor: regla desde int_ref_vendedor_fijo o Cartera
+    CASE
+        WHEN vf_ex.vendedor IS NOT NULL THEN vf_ex.vendedor
+        WHEN vf_def.vendedor IS NOT NULL THEN vf_def.vendedor
         ELSE COALESCE(c.vendedor, 'OTROS')
     END AS vendedor,
 
@@ -210,4 +224,6 @@ LEFT JOIN ref_alm_seg alm_seg ON alm_seg.key_desc = UPPER(LTRIM(RTRIM(c.attribut
 LEFT JOIN ref_alm_can alm_can ON alm_can.key_seg = UPPER(LTRIM(RTRIM(alm_seg.segmento))) AND alm_can.rn = 1
 LEFT JOIN ref_loc loc ON loc.key_loc = UPPER(LTRIM(RTRIM(q.localidad))) AND loc.rn = 1
 LEFT JOIN ref_sem sem ON sem.dia = q.dia AND sem.rn = 1
-WHERE q.anio = /* ANIO_CORTE */ AND q.mes = /* MES_CORTE */;
+LEFT JOIN ref_vf_exact vf_ex ON vf_ex.codigo_cliente = calc_cli.codigo_cliente AND vf_ex.key_dpto = UPPER(LTRIM(RTRIM(q.departamento))) AND vf_ex.rn = 1
+LEFT JOIN ref_vf_default vf_def ON vf_def.codigo_cliente = calc_cli.codigo_cliente AND vf_def.rn = 1
+WHERE q.anio = :anio_corte AND q.mes = :mes_corte;

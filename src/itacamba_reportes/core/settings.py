@@ -67,6 +67,9 @@ _SYNCED_ENV_KEYS: tuple[str, ...] = (
     "MAIL_GENERAL",
     "MAIL_COPIA_GENERAL",
     "MAIL_ALERT_ON_ERROR",
+    "DIAS_GRACIA_CIERRE",
+    "SCHEMA_AUTO_MIGRATE",
+    "PROYECCION_MES",
 )
 
 
@@ -144,6 +147,11 @@ class EnvConfig:
     MAIL_GENERAL: str | None = _get_env("MAIL_GENERAL")
     MAIL_COPIA_GENERAL: str | None = _get_env("MAIL_COPIA_GENERAL")
     MAIL_ALERT_ON_ERROR: bool = _get_bool("MAIL_ALERT_ON_ERROR", default="yes")
+
+    # Control operativo y validaciones de cierre / esquema / proyeccion
+    DIAS_GRACIA_CIERRE: int = max(0, int(_get_env("DIAS_GRACIA_CIERRE", default=0, cast=int) or 0))
+    SCHEMA_AUTO_MIGRATE: bool = _get_bool("SCHEMA_AUTO_MIGRATE", default="false")
+    PROYECCION_MES: str | None = _get_env("PROYECCION_MES")
 
     @classmethod
     def _require_path_with_fallback(
@@ -300,3 +308,6 @@ class EnvConfig:
         cls.MAIL_GENERAL = _get_env("MAIL_GENERAL")
         cls.MAIL_COPIA_GENERAL = _get_env("MAIL_COPIA_GENERAL")
         cls.MAIL_ALERT_ON_ERROR = _get_bool("MAIL_ALERT_ON_ERROR", default="yes")
+        cls.DIAS_GRACIA_CIERRE = max(0, int(_get_env("DIAS_GRACIA_CIERRE", default=0, cast=int) or 0))
+        cls.SCHEMA_AUTO_MIGRATE = _get_bool("SCHEMA_AUTO_MIGRATE", default="false")
+        cls.PROYECCION_MES = _get_env("PROYECCION_MES")

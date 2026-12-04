@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
+import os
 import time
-from datetime import datetime, timedelta
-from typing import Any, Callable
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Iterator
 
 from sqlalchemy import text
 
@@ -42,8 +44,8 @@ def resolve_sap_period_bounds(
     if corte_fecha:
         try:
             dt_hasta = datetime.fromisoformat(str(corte_fecha))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.warning("corte_fecha inválido (%r) al resolver período SAP: %s", corte_fecha, exc)
 
     dt_hasta_eff = dt_hasta if incluir_hoy else (dt_hasta - timedelta(days=1))
     dt_desde = dt_hasta_eff.replace(day=1)
@@ -52,8 +54,8 @@ def resolve_sap_period_bounds(
             dt_desde = datetime.fromisoformat(str(fecha_desde))
             if not incluir_hoy:
                 dt_hasta_eff = max(dt_desde, dt_hasta - timedelta(days=1))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.warning("fecha_desde inválido (%r) al resolver período SAP: %s", fecha_desde, exc)
     if dt_hasta_eff.year != dt_desde.year and dt_desde.month > dt_hasta_eff.month:
         logger.warning(
             "Rango SAP GD20 cruza cambio de año (%s -> %s); ajustando período GD20 al ejercicio %04d (1..%d) para evitar intervalo inválido LOW > HIGH.",
@@ -129,6 +131,150 @@ def download_all_sap_inputs(
     )
 
 
+def resolve_effective_target_month(
+    *,
+    corte_fecha: date | str | None = None,
+    is_fin_de_mes: bool = False,
+    incluir_hasta: bool = False,
+) -> tuple[int, int] | None:
+    if not corte_fecha:
+        return None
+    raw = str(corte_fecha).strip()[:10]
+    try:
+        dt = date.fromisoformat(raw)
+    except ValueError as exc:
+        logger.warning("corte_fecha inválido (%r) al calcular período objetivo: %s", corte_fecha, exc)
+        return None
+    eff_dt = dt if (incluir_hasta or is_fin_de_mes) else (dt - timedelta(days=1))
+    return int(eff_dt.year), int(eff_dt.month)
+
+
+def resolve_reference_date(
+    *,
+    corte_fecha: date | str | None = None,
+) -> date | None:
+    if not corte_fecha:
+        return None
+    try:
+        return date.fromisoformat(str(corte_fecha).strip()[:10])
+    except ValueError:
+        return None
+
+
+@contextmanager
+def _local_cycle_file_lock() -> Iterator[None]:
+    lock_path = EnvConfig.PROJECT_ROOT / "storage" / "state" / "elt_cycle.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+", encoding="utf-8")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError as exc:
+                raise RuntimeError(
+                    "Ya existe otra ejecución del bot en curso en este equipo (bloqueo local activo)."
+                ) from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise RuntimeError(
+                    "Ya existe otra ejecución del bot en curso en este equipo (bloqueo local activo)."
+                ) from exc
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception as exc:
+                logger.debug("No se pudo liberar archivo lock local: %s", exc)
+        fh.close()
+
+
+@contextmanager
+def pipeline_cycle_lock(
+    lock_name: str = "Itacamba_Reportes_ELT_Cycle",
+    *,
+    eng: Any | None = None,
+) -> Iterator[None]:
+    import itacamba_reportes.core.db.connection as conn_mod
+
+    with _local_cycle_file_lock():
+        target_eng = eng or conn_mod._engine
+        if target_eng is None and EnvConfig.DATABASE_URL:
+            try:
+                target_eng = get_engine()
+            except Exception as exc:
+                logger.debug("Omitiendo sp_getapplock previo al Paso 1 por error de conexión: %s", exc)
+                target_eng = None
+
+        is_mssql = target_eng is not None and getattr(getattr(target_eng, "dialect", None), "name", "") == "mssql"
+        if not is_mssql:
+            yield
+            return
+
+        lock_conn = None
+        lock_acquired = False
+        try:
+            auto_eng = target_eng.execution_options(isolation_level="AUTOCOMMIT")
+            lock_conn = auto_eng.connect()
+            rc = lock_conn.execute(
+                text(
+                    "DECLARE @rc INT; "
+                    "EXEC @rc = sp_getapplock @Resource = :res, @LockMode = 'Exclusive', "
+                    "@LockOwner = 'Session', @LockTimeout = 0; "
+                    "SELECT @rc;"
+                ),
+                {"res": lock_name},
+            ).scalar()
+            if rc is not None and int(rc) < 0:
+                raise RuntimeError(
+                    f"Ya existe otra ejecución del bot en curso sobre SQL Server (sp_getapplock rc={rc})."
+                )
+            lock_acquired = True
+        except RuntimeError:
+            if lock_conn is not None:
+                lock_conn.close()
+            raise
+        except Exception as exc:
+            logger.debug("No se pudo adquirir sp_getapplock previo al Paso 1 (%s); se continuará bajo lock local.", exc)
+            if lock_conn is not None:
+                try:
+                    lock_conn.close()
+                except Exception as close_exc:
+                    logger.debug("Error cerrando conexión fallida de sp_getapplock: %s", close_exc)
+                lock_conn = None
+
+        try:
+            yield
+        finally:
+            if lock_conn is not None:
+                if lock_acquired:
+                    try:
+                        lock_conn.execute(
+                            text("EXEC sp_releaseapplock @Resource = :res, @LockOwner = 'Session';"),
+                            {"res": lock_name},
+                        )
+                    except Exception as exc:
+                        logger.warning("No se pudo liberar sp_releaseapplock (%s): %s", lock_name, exc)
+                try:
+                    lock_conn.close()
+                except Exception as exc:
+                    logger.debug("Error cerrando conexión de lock SQL: %s", exc)
+
+
 def run_elt_cycle(
     steps: list[tuple[int, str, Callable[[], None]]],
     *,
@@ -138,10 +284,12 @@ def run_elt_cycle(
     on_step_error: Callable[[int, str, float, Exception], None] | None = None,
     on_cancelled: Callable[[int, str], None] | None = None,
     is_closure: bool = False,
+    reference_date: date | None = None,
+    grace_days: int | None = None,
 ) -> bool:
     reset_pending_historial_export()
     finalized_transitions = False
-    with cycle_period_coordination():
+    with pipeline_cycle_lock(), cycle_period_coordination():
         for step_num, step_name, step_fn in steps:
             if should_stop is not None and should_stop():
                 logger.warning("Ejecución cancelada antes de iniciar el paso %d (%s)", step_num, step_name)
@@ -150,7 +298,11 @@ def run_elt_cycle(
                 return False
 
             if step_num >= 6 and not finalized_transitions:
-                finalize_cycle_period_transitions(is_closure=is_closure)
+                finalize_cycle_period_transitions(
+                    is_closure=is_closure,
+                    grace_days=grace_days,
+                    reference_date=reference_date,
+                )
                 finalized_transitions = True
 
             if on_step_start is not None:
@@ -172,6 +324,10 @@ def run_elt_cycle(
                 return False
 
         if not finalized_transitions:
-            finalize_cycle_period_transitions(is_closure=is_closure)
+            finalize_cycle_period_transitions(
+                is_closure=is_closure,
+                grace_days=grace_days,
+                reference_date=reference_date,
+            )
 
     return True

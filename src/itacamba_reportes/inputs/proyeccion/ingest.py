@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 import pandas as pd
 
 from itacamba_reportes.core.db.bulk import bulk_insert_df
@@ -35,6 +37,60 @@ def find_target_sheet(path: Path) -> str:
     raise SheetNotFoundError(
         f"No se encontró una hoja que inicie con 'RF AJUSTADO SEMANAL' en '{path.name}'. Hojas disponibles: {sheets}"
     )
+
+
+def _parse_year_month(raw: str | None, source_label: str) -> tuple[int, int] | None:
+    if raw is None:
+        return None
+    text_val = str(raw).strip()
+    if not text_val or text_val.upper() in ("AUTO", "NONE", "NULL"):
+        return None
+    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})", text_val)
+    if not m:
+        raise ValueError(f"Formato inválido para {source_label} ('{text_val}'); se esperaba YYYY-MM (ej: 2026-12).")
+    anio, mes = int(m.group(1)), int(m.group(2))
+    if not 1 <= mes <= 12:
+        raise ValueError(f"Mes fuera de rango en {source_label}: {text_val}")
+    return anio, mes
+
+
+def validate_proyeccion_period(
+    target_anio: int,
+    target_mes: int,
+    *,
+    conn: Any | None = None,
+    eng: Any | None = None,
+) -> None:
+    from itacamba_reportes.inputs.referencias.ingest import get_ref_parametro
+
+    param_raw = get_ref_parametro("MES_PROYECCION", conn=conn, eng=eng)
+    expected = _parse_year_month(param_raw, "REFERENCIAS[Parametros].MES_PROYECCION")
+    if expected is None:
+        expected = _parse_year_month(EnvConfig.PROYECCION_MES, "PROYECCION_MES (.env)")
+
+    target_ym = (int(target_anio), int(target_mes))
+    if expected is not None and expected != target_ym:
+        raise ValueError(
+            f"Desfase en PROYECCION-SEMANAL: la configuración indica {expected[0]:04d}-{expected[1]:02d}, "
+            f"pero DESPACHO MES está procesando {target_ym[0]:04d}-{target_ym[1]:02d}. "
+            "Actualiza PROYECCION-SEMANAL.xlsx y MES_PROYECCION antes de continuar."
+        )
+
+    try:
+        proy_path = resolve_proyeccion_path()
+        if proy_path.exists():
+            mtime_dt = datetime.fromtimestamp(proy_path.stat().st_mtime)
+            if (mtime_dt.year, mtime_dt.month) < target_ym and date.today().day > 2:
+                logger.warning(
+                    "ATENCIÓN PROYECCIÓN: '%s' tiene última modificación %s, anterior al período procesado %04d-%02d. "
+                    "Configura MES_PROYECCION en REFERENCIAS[Parametros] para validación estricta.",
+                    proy_path.name,
+                    mtime_dt.strftime("%Y-%m-%d"),
+                    target_ym[0],
+                    target_ym[1],
+                )
+    except FileNotFoundError:
+        pass
 
 
 def ingest_proyeccion() -> int:

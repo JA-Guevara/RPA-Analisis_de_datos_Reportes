@@ -276,8 +276,8 @@ def _read_text_spreadsheet_fallback(path: Path, sheet: str | int, header_row: in
                 )
         except SheetNotFoundError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Fallback tras fallo de SpreadsheetML en '%s': %s", path.name, exc)
 
     if "<table" in low or "<html" in low:
         rows = _extract_html_rows_fast(text)
@@ -287,8 +287,8 @@ def _read_text_spreadsheet_fallback(path: Path, sheet: str | int, header_row: in
     if "\t" in text[:4096]:
         try:
             return pd.read_csv(path, sep="\t", header=header_row, encoding="latin-1")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Fallback tras fallo leyendo TSV en '%s': %s", path.name, exc)
     return None
 
 
@@ -318,8 +318,8 @@ def list_excel_sheets(path: Path) -> list[str]:
         import python_calamine
         wb = python_calamine.CalamineWorkbook.from_path(path)
         return list(wb.sheet_names)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Calamine no pudo listar hojas de '%s', probando openpyxl: %s", path.name, exc)
     try:
         import openpyxl
         wb = openpyxl.load_workbook(path, read_only=True)

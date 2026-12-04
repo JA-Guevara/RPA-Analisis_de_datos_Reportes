@@ -69,8 +69,8 @@ def _com_context():
         if initialized and pythoncom_mod is not None:
             try:
                 pythoncom_mod.CoUninitialize()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Error al liberar contexto COM: %s", exc)
 
 
 class UiLogHandler(logging.Handler):
@@ -318,7 +318,11 @@ class BotBridge:
 
     def _run_pipeline_worker(self, params: dict[str, Any]) -> None:
         # Trabajador que ejecuta secuencialmente las 6 etapas reales vía orquestador único.
-        from itacamba_reportes.core.orchestrator import run_elt_cycle
+        from itacamba_reportes.core.orchestrator import (
+            resolve_effective_target_month,
+            resolve_reference_date,
+            run_elt_cycle,
+        )
         from itacamba_reportes.core.settings import EnvConfig
 
         if ENV_FILE_PATH.exists():
@@ -331,6 +335,12 @@ class BotBridge:
         incluir_hoy = bool(params.get("incluirHoy", False))
         descargar_sap = bool(params.get("descargarSap", False))
         is_fin_de_mes = bool(params.get("cerrarMes", modo == "cierre"))
+        target_month = resolve_effective_target_month(
+            corte_fecha=corte_fecha,
+            is_fin_de_mes=is_fin_de_mes,
+            incluir_hasta=incluir_hoy,
+        )
+        ref_date = resolve_reference_date(corte_fecha=corte_fecha)
 
         step1_label = "Verificación SQL y Descarga SAP" if descargar_sap else "Verificación SQL Server y Esquema"
         steps = [
@@ -347,12 +357,14 @@ class BotBridge:
                 is_fin_de_mes=is_fin_de_mes,
                 corte_fecha=corte_fecha,
                 incluir_hasta=incluir_hoy,
+                target_month=target_month,
             )),
             (5, "GD20 Base Panel y Ventas BI", lambda: self._step_gd20(
                 is_fin_de_mes=is_fin_de_mes,
                 corte_fecha=corte_fecha,
                 fecha_desde=fecha_desde,
                 incluir_hasta=incluir_hoy,
+                target_month=target_month,
             )),
             (6, "Exportación Reportes BI en Paralelo", lambda: self._step_exportaciones(
                 corte_fecha=corte_fecha,
@@ -409,6 +421,7 @@ class BotBridge:
                     on_step_error=_on_error,
                     on_cancelled=_on_cancelled,
                     is_closure=is_fin_de_mes,
+                    reference_date=ref_date,
                 )
             with self._execution_lock:
                 if completed and not self._execution_state["has_error"]:
@@ -507,16 +520,23 @@ class BotBridge:
         is_fin_de_mes: bool = False,
         corte_fecha: str | None = None,
         incluir_hasta: bool = False,
+        target_month: tuple[int, int] | None = None,
     ) -> None:
         from itacamba_reportes.inputs.query.pipeline import run_pipeline as run_qry
         from itacamba_reportes.outputs.despacho_bi.pipeline import run_pipeline as run_dbi
         from itacamba_reportes.outputs.despacho_mes.pipeline import run_pipeline as run_dmes
-        run_qry(
-            corte_fecha=corte_fecha,
-            is_fin_de_mes=is_fin_de_mes,
-            incluir_hasta=incluir_hasta,
-        )
-        run_dbi(do_export=False, is_closure=is_fin_de_mes)
+        q_kw: dict[str, Any] = {
+            "corte_fecha": corte_fecha,
+            "is_fin_de_mes": is_fin_de_mes,
+            "incluir_hasta": incluir_hasta,
+        }
+        if target_month is not None:
+            q_kw["target_month"] = target_month
+        run_qry(**q_kw)
+        dbi_kw: dict[str, Any] = {"do_export": False, "is_closure": is_fin_de_mes}
+        if target_month is not None:
+            dbi_kw["target_month"] = target_month
+        run_dbi(**dbi_kw)
         run_dmes(
             corte_fecha=corte_fecha,
             is_fin_de_mes=is_fin_de_mes,
@@ -530,6 +550,7 @@ class BotBridge:
         corte_fecha: str | None,
         fecha_desde: str | None = None,
         incluir_hasta: bool = False,
+        target_month: tuple[int, int] | None = None,
     ) -> None:
         from itacamba_reportes.inputs.gd20.pipeline import run_pipeline as run_gd
         from itacamba_reportes.outputs.ventas_bi.pipeline import run_pipeline as run_vbi
@@ -539,7 +560,10 @@ class BotBridge:
             fecha_desde=fecha_desde,
             incluir_hasta=incluir_hasta,
         )
-        run_vbi(do_export=False, is_closure=is_fin_de_mes)
+        vbi_kw: dict[str, Any] = {"do_export": False, "is_closure": is_fin_de_mes}
+        if target_month is not None:
+            vbi_kw["target_month"] = target_month
+        run_vbi(**vbi_kw)
 
     def _step_exportaciones(
         self,
@@ -1094,8 +1118,8 @@ class BotBridge:
                                 error_message=str(msg_err),
                                 profile_name=schedule_name,
                             )
-                        except Exception:
-                            pass
+                        except Exception as mail_exc:
+                            logger.warning("No se pudo despachar alerta del programador por Webhook: %s", mail_exc)
 
                 next_job = pending[0] if pending else (jobs[next_index] if next_index < len(jobs) else None)
                 remaining = len(pending) + (len(jobs) - next_index) + (1 if current_job is not None else 0)
@@ -1779,8 +1803,8 @@ class BotBridge:
                 parsed = json.loads(profile_json) if isinstance(profile_json, str) else profile_json
                 if isinstance(parsed, dict):
                     prof_obj = parsed
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("profile_json inválido en validate_web_configuration: %s", exc)
         if not prof_obj:
             profiles = self.get_execution_profiles()
             p_key = str(profile_id).split(":")[0] if profile_id else None
