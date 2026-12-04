@@ -17,7 +17,10 @@ def launch_gui(debug: bool = False) -> int:
         print("Ejecuta en tu terminal: pip install pywebview\n")
         return 1
 
+    from itacamba_reportes.core.logging_config import setup_logging
     from itacamba_reportes.ui.bridge import BotBridge
+
+    setup_logging()
 
     html_path = Path(__file__).resolve().parent / "web" / "index.html"
     if not html_path.exists():
@@ -38,6 +41,17 @@ def launch_gui(debug: bool = False) -> int:
         resizable=True,
     )
 
+    def _on_window_closing() -> None:
+        try:
+            bridge.stop_schedule()
+        except Exception:
+            pass
+        try:
+            bridge.stop_pipeline()
+        except Exception:
+            pass
+
+    window.events.closing += _on_window_closing
     webview.start(debug=debug)
     return 0
 

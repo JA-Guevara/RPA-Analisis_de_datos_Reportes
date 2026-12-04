@@ -14,6 +14,14 @@ def execute_logout(
 ) -> None:
     sel = selectors or SELECTORES_SAP.barra
     try:
+        for _ in range(2):
+            try:
+                active_wnd = getattr(session_manager.session.ActiveWindow, "Name", "")
+                if not active_wnd or active_wnd == "wnd[0]":
+                    break
+                session_manager.send_vkey(12, window_id=active_wnd)
+            except Exception:
+                break
         session_manager.set_text(sel.okcode, "/nex")
         session_manager.send_vkey(sel.btn_enter_key, window_id=SELECTORES_SAP.ventana.main)
         logger.info("Cierre de sesion SAP ejecutado (/nex)")

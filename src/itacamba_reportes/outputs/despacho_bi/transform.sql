@@ -8,46 +8,46 @@ DELETE FROM [int_despacho_bi] WHERE anio = /* ANIO_CORTE */ AND mes = /* MES_COR
 
 -- 2. Insertar los despachos enriquecidos con cruces en BD
 WITH ref_cen AS (
-    SELECT centro, codigo_sap_cliente, nombre,
+    SELECT UPPER(LTRIM(RTRIM(centro))) AS key_centro, codigo_sap_cliente, nombre,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(centro))) ORDER BY id) AS rn
     FROM [int_ref_centro]
-    WHERE centro IS NOT NULL AND centro <> ''
+    WHERE centro IS NOT NULL AND LTRIM(RTRIM(centro)) <> ''
 ),
 ref_eq_v AS (
-    SELECT vendedor_sap, vendedor, vendedor_ok, equipo,
+    SELECT UPPER(LTRIM(RTRIM(vendedor_sap))) AS key_vendedor, vendedor, vendedor_ok, equipo,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(vendedor_sap))) ORDER BY id) AS rn
     FROM [int_ref_equipo]
-    WHERE vendedor_sap IS NOT NULL AND vendedor_sap <> ''
+    WHERE vendedor_sap IS NOT NULL AND LTRIM(RTRIM(vendedor_sap)) <> ''
 ),
 ref_eq_g AS (
-    SELECT grupo_vendedores, equipo,
+    SELECT UPPER(LTRIM(RTRIM(grupo_vendedores))) AS key_grp, equipo,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(grupo_vendedores))) ORDER BY id) AS rn
     FROM [int_ref_equipo]
-    WHERE grupo_vendedores IS NOT NULL AND grupo_vendedores <> ''
+    WHERE grupo_vendedores IS NOT NULL AND LTRIM(RTRIM(grupo_vendedores)) <> ''
 ),
 ref_eq_e AS (
-    SELECT equipo, gerencia,
+    SELECT UPPER(LTRIM(RTRIM(equipo))) AS key_eq, gerencia,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(equipo))) ORDER BY id) AS rn
     FROM [int_ref_equipo]
-    WHERE equipo IS NOT NULL AND equipo <> ''
+    WHERE equipo IS NOT NULL AND LTRIM(RTRIM(equipo)) <> ''
 ),
 ref_alm_seg AS (
-    SELECT descripcion_sap, segmento,
+    SELECT UPPER(LTRIM(RTRIM(descripcion_sap))) AS key_desc, segmento,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(descripcion_sap))) ORDER BY id) AS rn
     FROM [int_ref_almacen]
-    WHERE descripcion_sap IS NOT NULL AND descripcion_sap <> ''
+    WHERE descripcion_sap IS NOT NULL AND LTRIM(RTRIM(descripcion_sap)) <> ''
 ),
 ref_alm_can AS (
-    SELECT segmento, canal,
+    SELECT UPPER(LTRIM(RTRIM(segmento))) AS key_seg, canal,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(segmento))) ORDER BY id) AS rn
     FROM [int_ref_almacen]
-    WHERE segmento IS NOT NULL AND segmento <> ''
+    WHERE segmento IS NOT NULL AND LTRIM(RTRIM(segmento)) <> ''
 ),
 ref_loc AS (
-    SELECT localidad_despacho, localidad_im,
+    SELECT UPPER(LTRIM(RTRIM(localidad_despacho))) AS key_loc, localidad_im,
            ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(localidad_despacho))) ORDER BY id) AS rn
     FROM [int_ref_localidad]
-    WHERE localidad_despacho IS NOT NULL AND localidad_despacho <> ''
+    WHERE localidad_despacho IS NOT NULL AND LTRIM(RTRIM(localidad_despacho)) <> ''
 ),
 ref_sem AS (
     SELECT dia, semana,
@@ -188,26 +188,26 @@ SELECT
     q.cod_ruta AS rt
 
 FROM [int_query] q
-LEFT JOIN ref_cen cen_orig ON cen_orig.centro = UPPER(LTRIM(RTRIM(q.centro_origen))) AND cen_orig.rn = 1
-LEFT JOIN ref_cen cen ON cen.centro = UPPER(LTRIM(RTRIM(q.centro_destino))) AND cen.rn = 1
+LEFT JOIN ref_cen cen_orig ON cen_orig.key_centro = UPPER(LTRIM(RTRIM(q.centro_origen))) AND cen_orig.rn = 1
+LEFT JOIN ref_cen cen ON cen.key_centro = UPPER(LTRIM(RTRIM(q.centro_destino))) AND cen.rn = 1
 CROSS APPLY (
     SELECT CASE 
         WHEN LEN(CAST(q.cod_destinatario AS VARCHAR(20))) <= 5 
-        THEN COALESCE(cen.codigo_sap_cliente, q.cod_destinatario)
+        THEN COALESCE(NULLIF(cen.codigo_sap_cliente, 0), q.cod_destinatario)
         ELSE q.cod_destinatario
     END AS codigo_cliente
 ) calc_cli
 LEFT JOIN [int_cartera] c ON c.cliente = calc_cli.codigo_cliente
-LEFT JOIN ref_eq_v eq_v ON eq_v.vendedor_sap = c.vendedor AND eq_v.rn = 1
-LEFT JOIN ref_eq_g eq_g ON eq_g.grupo_vendedores = c.grupo_vendedores AND eq_g.rn = 1
-LEFT JOIN ref_eq_e eq_e ON eq_e.equipo = (
+LEFT JOIN ref_eq_v eq_v ON eq_v.key_vendedor = UPPER(LTRIM(RTRIM(c.vendedor))) AND eq_v.rn = 1
+LEFT JOIN ref_eq_g eq_g ON eq_g.key_grp = UPPER(LTRIM(RTRIM(c.grupo_vendedores))) AND eq_g.rn = 1
+LEFT JOIN ref_eq_e eq_e ON eq_e.key_eq = UPPER(LTRIM(RTRIM(
     CASE 
         WHEN q.material LIKE '%CEMENTO%' THEN eq_v.equipo 
         ELSE eq_g.equipo 
     END
-) AND eq_e.rn = 1
-LEFT JOIN ref_alm_seg alm_seg ON alm_seg.descripcion_sap = c.attribute_10 AND alm_seg.rn = 1
-LEFT JOIN ref_alm_can alm_can ON alm_can.segmento = alm_seg.segmento AND alm_can.rn = 1
-LEFT JOIN ref_loc loc ON loc.localidad_despacho = q.localidad AND loc.rn = 1
+))) AND eq_e.rn = 1
+LEFT JOIN ref_alm_seg alm_seg ON alm_seg.key_desc = UPPER(LTRIM(RTRIM(c.attribute_10))) AND alm_seg.rn = 1
+LEFT JOIN ref_alm_can alm_can ON alm_can.key_seg = UPPER(LTRIM(RTRIM(alm_seg.segmento))) AND alm_can.rn = 1
+LEFT JOIN ref_loc loc ON loc.key_loc = UPPER(LTRIM(RTRIM(q.localidad))) AND loc.rn = 1
 LEFT JOIN ref_sem sem ON sem.dia = q.dia AND sem.rn = 1
 WHERE q.anio = /* ANIO_CORTE */ AND q.mes = /* MES_CORTE */;

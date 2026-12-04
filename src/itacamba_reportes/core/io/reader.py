@@ -392,7 +392,9 @@ def coerce_numeric_series(
             )
     if fill_zero:
         parsed = parsed.fillna(0)
-        return parsed.astype("int64") if as_int else parsed.astype(float)
+        return parsed.round(0).astype("int64") if as_int else parsed.astype(float)
+    if as_int:
+        return parsed.round(0).astype("Int64")
     return parsed
 
 
@@ -529,6 +531,7 @@ class FastExcelReader:
         if self.spec.column_renames:
             df.columns = raw_cols
             df = df.rename(columns=dict(self.spec.column_renames))
+            df = df.loc[:, ~df.columns.duplicated()]
 
         if self.spec.required_columns:
             missing = [c for c in self.spec.required_columns if c not in df.columns]

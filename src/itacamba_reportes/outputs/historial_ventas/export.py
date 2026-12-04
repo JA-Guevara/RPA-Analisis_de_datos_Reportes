@@ -12,6 +12,7 @@ from itacamba_reportes.core.audit.period_control import (
     _fetch_sales_metrics,
     _upsert_period_control_row,
     consolidate_month_to_history,
+    ensure_period_writable,
     get_active_period,
     get_latest_period,
 )
@@ -127,11 +128,11 @@ def _coerce_dataframe_to_model(df: pd.DataFrame, model_cls: Any) -> pd.DataFrame
             out[col.name] = pd.to_datetime(series, errors="coerce")
         elif isinstance(col.type, String):
             max_len = getattr(col.type, "length", None)
-            s = series.where(series.notna(), None)
-            s = s.apply(lambda v: None if v is None or str(v).strip() in ("", "nan", "None", "<NA>") else str(v).strip())
+            s = series.astype("string").str.strip()
+            s = s.mask(s.isin(["", "nan", "None", "<NA>"]))
             if max_len:
-                s = s.apply(lambda v: v[:max_len] if isinstance(v, str) and len(v) > max_len else v)
-            out[col.name] = s
+                s = s.str.slice(0, max_len)
+            out[col.name] = s.astype(object).where(s.notna(), None)
     valid_cols = [c.name for c in model_cls.__table__.columns if c.name in out.columns and c.name not in ("id", "created_at", "updated_at")]
     return out[valid_cols]
 
@@ -166,9 +167,11 @@ def _upsert_imported_partitions(
     df_coerced: pd.DataFrame,
     date_fallback_col: str,
     only_before_period: tuple[int, int] | None,
-) -> set[tuple[int, int]]:
+    *,
+    force_closed: bool = False,
+) -> tuple[set[tuple[int, int]], int]:
     if df_coerced.empty:
-        return set()
+        return set(), 0
 
     df_work = df_coerced.copy()
     if date_fallback_col in df_work.columns:
@@ -182,7 +185,7 @@ def _upsert_imported_partitions(
 
     df_work = df_work.dropna(subset=["anio", "mes"])
     if df_work.empty:
-        return set()
+        return set(), 0
 
     df_work["anio"] = df_work["anio"].astype(int)
     df_work["mes"] = df_work["mes"].astype(int)
@@ -192,17 +195,23 @@ def _upsert_imported_partitions(
         mask = (df_work["anio"] * 100 + df_work["mes"]) < bound
         df_work = df_work.loc[mask]
         if df_work.empty:
-            return set()
+            return set(), 0
 
     table_name = model_cls.__tablename__
+    grouped = list(df_work.groupby(["anio", "mes"], sort=True))
+    if not force_closed:
+        for anio_val, mes_val in (g[0] for g in grouped):
+            ensure_period_writable(int(anio_val), int(mes_val), conn=conn)
+
     imported_periods: set[tuple[int, int]] = set()
-    for (anio_val, mes_val), grp in df_work.groupby(["anio", "mes"], sort=True):
+    inserted_total = 0
+    for (anio_val, mes_val), grp in grouped:
         y, m = int(anio_val), int(mes_val)
         conn.execute(text(f"DELETE FROM [{table_name}] WHERE anio = :y AND mes = :m"), {"y": y, "m": m})
-        bulk_insert_df(model_cls, grp, truncate_first=False, engine=eng, conn=conn)
+        inserted_total += bulk_insert_df(model_cls, grp, truncate_first=False, engine=eng, conn=conn)
         imported_periods.add((y, m))
 
-    return imported_periods
+    return imported_periods, inserted_total
 
 
 def load_historial_ventas_excel(
@@ -210,6 +219,7 @@ def load_historial_ventas_excel(
     *,
     only_before_period: tuple[int, int] | None = None,
     replace_all: bool = False,
+    force_closed: bool = False,
 ) -> dict[str, Any]:
     target = _resolve_historial_input_path(file_path)
     sheets = list_excel_sheets(target)
@@ -245,12 +255,13 @@ def load_historial_ventas_excel(
         if replace_all:
             conn.execute(text("DELETE FROM [int_ventas_bi]"))
             conn.execute(text("DELETE FROM [int_despacho_bi]"))
+            conn.execute(text("DELETE FROM [etl_period_control]"))
 
-        v_periods = _upsert_imported_partitions(
-            conn, eng, SalesBiIntModel, df_sales_ready, "fe_contabilizacion", only_before_period
+        v_periods, v_inserted = _upsert_imported_partitions(
+            conn, eng, SalesBiIntModel, df_sales_ready, "fe_contabilizacion", only_before_period, force_closed=force_closed or replace_all
         )
-        d_periods = _upsert_imported_partitions(
-            conn, eng, DispatchBiIntModel, df_disp_ready, "fecha_salida", only_before_period
+        d_periods, d_inserted = _upsert_imported_partitions(
+            conn, eng, DispatchBiIntModel, df_disp_ready, "fecha_salida", only_before_period, force_closed=force_closed or replace_all
         )
         all_periods = v_periods | d_periods
 
@@ -262,6 +273,7 @@ def load_historial_ventas_excel(
                 y,
                 m,
                 status="CLOSED",
+                is_active_month=False,
                 ventas_metrics=v_m,
                 despacho_metrics=d_m,
                 closed_at=now,
@@ -271,14 +283,14 @@ def load_historial_ventas_excel(
     logger.info(
         "Histórico importado directo a tablas acumulativas desde '%s': %d filas VENTAS, %d filas DESPACHOS en %d período(s)",
         target.name,
-        len(df_sales_ready),
-        len(df_disp_ready),
+        v_inserted,
+        d_inserted,
         len(all_periods),
     )
     return {
         "file": str(target),
-        "ventas_rows": len(df_sales_ready),
-        "despacho_rows": len(df_disp_ready),
+        "ventas_rows": v_inserted,
+        "despacho_rows": d_inserted,
         "periods": sorted(f"{y:04d}-{m:02d}" for y, m in all_periods),
     }
 

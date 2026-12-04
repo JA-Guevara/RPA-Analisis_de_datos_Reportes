@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import threading
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Iterator
 
 from sqlalchemy import Boolean, Column, DateTime, Index, Integer, Numeric, String, inspect, text
 from sqlalchemy.engine import Engine
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _HISTORIAL_DIRTY_LOCK = threading.Lock()
 _PENDING_HISTORIAL_PERIODS: set[tuple[int, int]] = set()
+_CYCLE_TLS = threading.local()
 
 
 class PeriodControlModel(Base, TimestampsMixin):
@@ -85,15 +87,64 @@ def reset_pending_historial_export() -> None:
         _PENDING_HISTORIAL_PERIODS.clear()
 
 
+def _is_cycle_deferred() -> bool:
+    return int(getattr(_CYCLE_TLS, "defer_depth", 0) or 0) > 0
+
+
+def record_cycle_period(period: tuple[int, int]) -> None:
+    if not _is_cycle_deferred():
+        _CYCLE_TLS.last_target_period = (int(period[0]), int(period[1]))
+        return
+    periods = getattr(_CYCLE_TLS, "periods", None)
+    if periods is None:
+        periods = []
+        _CYCLE_TLS.periods = periods
+    norm = (int(period[0]), int(period[1]))
+    periods.append(norm)
+    _CYCLE_TLS.last_target_period = max(periods)
+
+
+def get_cycle_target_period() -> tuple[int, int] | None:
+    return getattr(_CYCLE_TLS, "last_target_period", None)
+
+
+def clear_cycle_period_state() -> None:
+    _CYCLE_TLS.periods = []
+    _CYCLE_TLS.last_target_period = None
+
+
+@contextmanager
+def cycle_period_coordination() -> Iterator[None]:
+    prev_depth = int(getattr(_CYCLE_TLS, "defer_depth", 0) or 0)
+    prev_periods = list(getattr(_CYCLE_TLS, "periods", []) or [])
+    prev_target = getattr(_CYCLE_TLS, "last_target_period", None)
+    _CYCLE_TLS.defer_depth = prev_depth + 1
+    _CYCLE_TLS.periods = []
+    _CYCLE_TLS.last_target_period = None
+    try:
+        yield
+    finally:
+        _CYCLE_TLS.defer_depth = prev_depth
+        if prev_depth > 0:
+            _CYCLE_TLS.periods = prev_periods
+            _CYCLE_TLS.last_target_period = prev_target
+        else:
+            _CYCLE_TLS.periods = []
+            _CYCLE_TLS.last_target_period = None
+
+
 def infer_dominant_period(table_name: str, eng: Engine | None = None, where_sql: str = "") -> tuple[int, int] | None:
     db_eng = eng or get_engine()
     insp = inspect(db_eng)
     if not insp.has_table(table_name):
         return None
     clause = f"WHERE anio IS NOT NULL AND mes IS NOT NULL{(' AND ' + where_sql) if where_sql else ''}"
+    is_mssql = getattr(db_eng.dialect, "name", "") == "mssql"
+    top_sql = "TOP 1 " if is_mssql else ""
+    limit_sql = "" if is_mssql else " LIMIT 1"
     sql = (
-        f"SELECT anio, mes, COUNT(*) AS cnt FROM [{table_name}] "
-        f"{clause} GROUP BY anio, mes ORDER BY cnt DESC, anio DESC, mes DESC"
+        f"SELECT {top_sql}anio, mes, COUNT(*) AS cnt FROM [{table_name}] "
+        f"{clause} GROUP BY anio, mes ORDER BY cnt DESC, anio DESC, mes DESC{limit_sql}"
     )
     with db_eng.connect() as conn:
         row = conn.execute(text(sql)).fetchone()
@@ -106,12 +157,15 @@ def get_latest_period(table_name: str, eng: Engine | None = None) -> tuple[int, 
     db_eng = eng or get_engine()
     if not inspect(db_eng).has_table(table_name):
         return None
+    is_mssql = getattr(db_eng.dialect, "name", "") == "mssql"
+    top_sql = "TOP 1 " if is_mssql else ""
+    limit_sql = "" if is_mssql else " LIMIT 1"
     with db_eng.connect() as conn:
         row = conn.execute(
             text(
-                f"SELECT anio, mes FROM [{table_name}] "
+                f"SELECT {top_sql}anio, mes FROM [{table_name}] "
                 "WHERE anio IS NOT NULL AND mes IS NOT NULL "
-                "ORDER BY anio DESC, mes DESC"
+                f"ORDER BY anio DESC, mes DESC{limit_sql}"
             )
         ).fetchone()
     if not row or row[0] is None or row[1] is None:
@@ -313,6 +367,42 @@ def _fetch_projection_total(conn: Any) -> float:
     return float(row[0] or 0.0) if row else 0.0
 
 
+def _consolidate_month_on_conn(
+    conn: Any,
+    anio: int,
+    mes: int,
+    *,
+    has_ventas: bool,
+    has_despacho: bool,
+    has_period_ctrl: bool,
+    close_period: bool = True,
+    notes: str | None = None,
+) -> tuple[tuple[int, int, float], tuple[int, float, float], bool]:
+    now = datetime.now().replace(microsecond=0)
+    v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes) if has_ventas else (0, 0.0, 0.0)
+    d_metrics = _fetch_dispatch_metrics(conn, "int_despacho_bi", anio, mes) if has_despacho else (0, 0.0, 0.0)
+
+    if has_period_ctrl:
+        _upsert_period_control_row(
+            conn,
+            anio,
+            mes,
+            status="CLOSED" if close_period else "OPEN",
+            is_active_month=False if close_period else None,
+            ventas_metrics=v_metrics,
+            despacho_metrics=d_metrics,
+            closed_at=now if close_period else None,
+            notes=notes,
+        )
+
+    has_data = v_metrics[0] > 0 or d_metrics[0] > 0
+    return (
+        (v_metrics[0], v_metrics[1], v_metrics[2]),
+        (d_metrics[0], d_metrics[1], d_metrics[2]),
+        has_data,
+    )
+
+
 def consolidate_month_to_history(
     anio: int,
     mes: int,
@@ -320,38 +410,50 @@ def consolidate_month_to_history(
     close_period: bool = True,
     notes: str | None = None,
     eng: Engine | None = None,
+    conn: Any | None = None,
+    defer_historial_mark: bool = False,
 ) -> dict[str, Any]:
     # Cierra y audita el periodo indicado directamente sobre las tablas acumulativas
-    db_eng = eng or get_engine()
-    insp = inspect(db_eng)
-    has_ventas = insp.has_table("int_ventas_bi")
-    has_despacho = insp.has_table("int_despacho_bi")
-    has_period_ctrl = insp.has_table("etl_period_control")
-
-    if not (has_ventas or has_despacho):
-        return {"anio": anio, "mes": mes, "ventas_rows": 0, "despacho_rows": 0, "consolidated": False}
-
-    now = datetime.now().replace(microsecond=0)
-    with db_eng.begin() as conn:
-        v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes) if has_ventas else (0, 0.0, 0.0)
-        d_metrics = _fetch_dispatch_metrics(conn, "int_despacho_bi", anio, mes) if has_despacho else (0, 0.0, 0.0)
-
-        if has_period_ctrl:
-            _upsert_period_control_row(
-                conn,
+    if conn is not None:
+        insp = inspect(conn)
+        has_ventas = insp.has_table("int_ventas_bi")
+        has_despacho = insp.has_table("int_despacho_bi")
+        has_period_ctrl = insp.has_table("etl_period_control")
+        if not (has_ventas or has_despacho):
+            return {"anio": anio, "mes": mes, "ventas_rows": 0, "despacho_rows": 0, "consolidated": False}
+        v_metrics, d_metrics, has_data = _consolidate_month_on_conn(
+            conn,
+            anio,
+            mes,
+            has_ventas=has_ventas,
+            has_despacho=has_despacho,
+            has_period_ctrl=has_period_ctrl,
+            close_period=close_period,
+            notes=notes,
+        )
+    else:
+        db_eng = eng or get_engine()
+        insp = inspect(db_eng)
+        has_ventas = insp.has_table("int_ventas_bi")
+        has_despacho = insp.has_table("int_despacho_bi")
+        has_period_ctrl = insp.has_table("etl_period_control")
+        if not (has_ventas or has_despacho):
+            return {"anio": anio, "mes": mes, "ventas_rows": 0, "despacho_rows": 0, "consolidated": False}
+        with db_eng.begin() as owned_conn:
+            v_metrics, d_metrics, has_data = _consolidate_month_on_conn(
+                owned_conn,
                 anio,
                 mes,
-                status="CLOSED" if close_period else "OPEN",
-                is_active_month=False if close_period else None,
-                ventas_metrics=v_metrics,
-                despacho_metrics=d_metrics,
-                closed_at=now if close_period else None,
+                has_ventas=has_ventas,
+                has_despacho=has_despacho,
+                has_period_ctrl=has_period_ctrl,
+                close_period=close_period,
                 notes=notes,
             )
 
-    has_data = v_metrics[0] > 0 or d_metrics[0] > 0
     if has_data:
-        mark_historial_export_needed((anio, mes))
+        if not defer_historial_mark:
+            mark_historial_export_needed((anio, mes))
         logger.info(
             "Período %04d-%02d cerrado en BD: int_ventas_bi=%d filas (%.2f t) | int_despacho_bi=%d filas (%.2f t)",
             anio,
@@ -373,25 +475,48 @@ def consolidate_month_to_history(
     }
 
 
-def prepare_period_transition(
+def _get_active_period_on_conn(conn: Any, has_period_ctrl: bool) -> tuple[int, int] | None:
+    if has_period_ctrl:
+        row = conn.execute(
+            text(
+                "SELECT anio, mes FROM [etl_period_control] "
+                "WHERE is_active_month = 1 ORDER BY anio DESC, mes DESC"
+            )
+        ).fetchone()
+        if row and row[0] is not None and row[1] is not None:
+            return int(row[0]), int(row[1])
+        row_open = conn.execute(
+            text(
+                "SELECT anio, mes FROM [etl_period_control] "
+                "WHERE status <> 'CLOSED' ORDER BY anio DESC, mes DESC"
+            )
+        ).fetchone()
+        if row_open and row_open[0] is not None and row_open[1] is not None:
+            return int(row_open[0]), int(row_open[1])
+    return None
+
+
+def _prepare_period_transition_on_conn(
+    conn: Any,
     target_anio: int,
     target_mes: int,
     *,
     is_closure: bool = False,
-    eng: Engine | None = None,
-) -> tuple[int, int] | None:
-    # Protege meses cerrados y sella automaticamente meses abiertos previos al cambiar de mes
-    db_eng = eng or get_engine()
-    insp = inspect(db_eng)
+    defer_close_previous: bool = False,
+    defer_historial_mark: bool = False,
+) -> list[tuple[int, int]]:
+    insp = inspect(conn)
     has_int_ventas = insp.has_table("int_ventas_bi")
     has_int_despacho = insp.has_table("int_despacho_bi")
     has_period_ctrl = insp.has_table("etl_period_control")
 
-    # 1. Candado estricto: jamás sobrescribir un período ya marcado CLOSED
-    ensure_period_writable(target_anio, target_mes, eng=db_eng)
+    ensure_period_writable(target_anio, target_mes, conn=conn)
 
-    candidate_periods: set[tuple[int, int]] = set()
-    with db_eng.connect() as conn:
+    promoted_list: list[tuple[int, int]] = []
+    target_key = (int(target_anio), int(target_mes))
+
+    if not defer_close_previous:
+        candidate_periods: set[tuple[int, int]] = set()
         if has_int_ventas:
             for r in conn.execute(
                 text("SELECT DISTINCT anio, mes FROM [int_ventas_bi] WHERE anio IS NOT NULL AND mes IS NOT NULL")
@@ -402,30 +527,20 @@ def prepare_period_transition(
                 text("SELECT DISTINCT anio, mes FROM [int_despacho_bi] WHERE anio IS NOT NULL AND mes IS NOT NULL")
             ).fetchall():
                 candidate_periods.add((int(r[0]), int(r[1])))
+        closed_periods: set[tuple[int, int]] = set()
         if has_period_ctrl:
             for r in conn.execute(
-                text("SELECT anio, mes FROM [etl_period_control] WHERE status <> 'CLOSED' OR status IS NULL")
+                text("SELECT anio, mes, status FROM [etl_period_control]")
             ).fetchall():
-                candidate_periods.add((int(r[0]), int(r[1])))
+                p_key = (int(r[0]), int(r[1]))
+                if str(r[2] or "").upper() == "CLOSED":
+                    closed_periods.add(p_key)
+                else:
+                    candidate_periods.add(p_key)
 
-    promoted: tuple[int, int] | None = None
-    target_key = (int(target_anio), int(target_mes))
-
-    for prev_y, prev_m in sorted(candidate_periods):
-        if (prev_y, prev_m) >= target_key:
-            continue
-
-        already_closed = False
-        if has_period_ctrl:
-            with db_eng.connect() as conn:
-                row = conn.execute(
-                    text("SELECT status FROM [etl_period_control] WHERE anio = :y AND mes = :m"),
-                    {"y": prev_y, "m": prev_m},
-                ).fetchone()
-                if row and str(row[0]).upper() == "CLOSED":
-                    already_closed = True
-
-        if not already_closed:
+        for prev_y, prev_m in sorted(candidate_periods):
+            if (prev_y, prev_m) >= target_key or (prev_y, prev_m) in closed_periods:
+                continue
             logger.info(
                 "Cambio de mes detectado (%04d-%02d -> %04d-%02d): sellando %04d-%02d como CLOSED sin tocar sus filas...",
                 prev_y,
@@ -435,30 +550,115 @@ def prepare_period_transition(
                 prev_y,
                 prev_m,
             )
-            consolidate_month_to_history(
+            res = consolidate_month_to_history(
                 prev_y,
                 prev_m,
                 close_period=True,
                 notes=f"Cierre automático al iniciar {target_anio:04d}-{target_mes:02d}",
-                eng=db_eng,
+                conn=conn,
+                defer_historial_mark=defer_historial_mark,
             )
-            promoted = (prev_y, prev_m)
+            if res.get("consolidated"):
+                promoted_list.append((prev_y, prev_m))
 
     if has_period_ctrl:
-        active_now = get_active_period(db_eng)
-        set_active = (active_now is None or target_key >= active_now) and not is_closure
-        with db_eng.begin() as conn:
-            # Durante la corrida (incluso en cierre de mes), el período queda OPEN hasta sellarse al final
+        active_now = _get_active_period_on_conn(conn, has_period_ctrl)
+        set_active = (active_now is None or target_key >= active_now or is_closure)
+        _upsert_period_control_row(
+            conn,
+            int(target_anio),
+            int(target_mes),
+            status="OPEN",
+            is_active_month=True if set_active else None,
+            last_run_at=datetime.now().replace(microsecond=0),
+        )
+
+    return promoted_list
+
+
+def prepare_period_transition(
+    target_anio: int,
+    target_mes: int,
+    *,
+    is_closure: bool = False,
+    eng: Engine | None = None,
+    conn: Any | None = None,
+    defer_close_previous: bool | None = None,
+    defer_historial_mark: bool = False,
+) -> tuple[int, int] | None:
+    # Protege meses cerrados y sella automaticamente meses abiertos previos al cambiar de mes
+    should_defer = _is_cycle_deferred() if defer_close_previous is None else bool(defer_close_previous)
+    record_cycle_period((target_anio, target_mes))
+
+    if conn is not None:
+        promoted = _prepare_period_transition_on_conn(
+            conn,
+            target_anio,
+            target_mes,
+            is_closure=is_closure,
+            defer_close_previous=should_defer,
+            defer_historial_mark=defer_historial_mark,
+        )
+    else:
+        db_eng = eng or get_engine()
+        with db_eng.begin() as owned_conn:
+            promoted = _prepare_period_transition_on_conn(
+                owned_conn,
+                target_anio,
+                target_mes,
+                is_closure=is_closure,
+                defer_close_previous=should_defer,
+                defer_historial_mark=True,
+            )
+        if not defer_historial_mark:
+            for p in promoted:
+                mark_historial_export_needed(p)
+
+    return promoted[-1] if promoted else None
+
+
+def finalize_cycle_period_transitions(
+    *,
+    is_closure: bool = False,
+    eng: Engine | None = None,
+) -> tuple[int, int] | None:
+    periods = list(getattr(_CYCLE_TLS, "periods", []) or [])
+    if not periods:
+        return None
+    seal_anchor = min(periods)
+    active_target = max(periods)
+    if seal_anchor != active_target:
+        logger.warning(
+            "Diferencia temporal de período entre DESPACHO (%04d-%02d) y VENTAS (%04d-%02d): se sella solo hasta anterior a %04d-%02d.",
+            active_target[0],
+            active_target[1],
+            seal_anchor[0],
+            seal_anchor[1],
+            seal_anchor[0],
+            seal_anchor[1],
+        )
+    db_eng = eng or get_engine()
+    with db_eng.begin() as conn:
+        promoted = _prepare_period_transition_on_conn(
+            conn,
+            seal_anchor[0],
+            seal_anchor[1],
+            is_closure=is_closure,
+            defer_close_previous=False,
+            defer_historial_mark=True,
+        )
+        if active_target != seal_anchor:
             _upsert_period_control_row(
                 conn,
-                int(target_anio),
-                int(target_mes),
+                active_target[0],
+                active_target[1],
                 status="OPEN",
-                is_active_month=True if set_active else None,
+                is_active_month=True,
                 last_run_at=datetime.now().replace(microsecond=0),
             )
-
-    return promoted
+    for p in promoted:
+        mark_historial_export_needed(p)
+    return promoted[-1] if promoted else None
 
 
 def update_open_period_metrics(
@@ -466,26 +666,31 @@ def update_open_period_metrics(
     mes: int,
     *,
     eng: Engine | None = None,
+    conn: Any | None = None,
 ) -> None:
-    db_eng = eng or get_engine()
-    insp = inspect(db_eng)
-    if not insp.has_table("etl_period_control"):
-        return
-
-    has_int_ventas = insp.has_table("int_ventas_bi")
-    has_int_despacho = insp.has_table("int_despacho_bi")
-
-    with db_eng.begin() as conn:
-        v_metrics = _fetch_sales_metrics(conn, "int_ventas_bi", anio, mes) if has_int_ventas else None
-        d_metrics = _fetch_dispatch_metrics(conn, "int_despacho_bi", anio, mes) if has_int_despacho else None
+    def _apply(active_conn: Any) -> None:
+        insp = inspect(active_conn)
+        if not insp.has_table("etl_period_control"):
+            return
+        has_int_ventas = insp.has_table("int_ventas_bi")
+        has_int_despacho = insp.has_table("int_despacho_bi")
+        v_metrics = _fetch_sales_metrics(active_conn, "int_ventas_bi", anio, mes) if has_int_ventas else None
+        d_metrics = _fetch_dispatch_metrics(active_conn, "int_despacho_bi", anio, mes) if has_int_despacho else None
         _upsert_period_control_row(
-            conn,
+            active_conn,
             anio,
             mes,
             ventas_metrics=v_metrics if v_metrics and v_metrics[0] > 0 else None,
             despacho_metrics=d_metrics if d_metrics and d_metrics[0] > 0 else None,
             last_run_at=datetime.now().replace(microsecond=0),
         )
+
+    if conn is not None:
+        _apply(conn)
+        return
+    db_eng = eng or get_engine()
+    with db_eng.begin() as owned_conn:
+        _apply(owned_conn)
 
 
 def _normalize_cutoff_datetime(corte_fecha: date | datetime | str | None) -> datetime:

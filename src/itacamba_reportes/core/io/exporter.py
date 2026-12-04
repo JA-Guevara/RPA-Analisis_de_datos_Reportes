@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -17,6 +18,13 @@ TECHNICAL_COLUMNS = frozenset({
     "created_at",
     "updated_at",
 })
+EXCEL_MAX_DATA_ROWS = 1_048_575
+
+
+def _excel_writer_kwargs(engine: str) -> dict:
+    if engine == "xlsxwriter":
+        return {"options": {"strings_to_formulas": False, "strings_to_urls": False}}
+    return {}
 
 
 def _atomic_write_target(target: Path, write_fn) -> None:
@@ -29,12 +37,20 @@ def _atomic_write_target(target: Path, write_fn) -> None:
                 tmp_target.unlink(missing_ok=True)
             write_fn(tmp_target, "openpyxl")
 
-        try:
-            os.replace(tmp_target, target)
-        except PermissionError as exc:
+        last_perm_exc: PermissionError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_target, target)
+                last_perm_exc = None
+                break
+            except PermissionError as exc:
+                last_perm_exc = exc
+                if attempt < 2:
+                    time.sleep(0.35)
+        if last_perm_exc is not None:
             raise PermissionError(
                 f"No se pudo actualizar '{target.name}' porque está abierto o bloqueado (Excel/Power BI). Ciérralo e intenta nuevamente."
-            ) from exc
+            ) from last_perm_exc
     finally:
         if tmp_target.exists():
             try:
@@ -110,7 +126,10 @@ class ExcelReportExporter:
         target: Path,
         engine: str,
     ) -> None:
-        with pd.ExcelWriter(target, engine=engine) as writer:
+        for sname, df in sheets.items():
+            if len(df) > EXCEL_MAX_DATA_ROWS:
+                raise ValueError(f"La hoja '{sname}' supera el límite de Excel ({len(df)} filas > {EXCEL_MAX_DATA_ROWS}).")
+        with pd.ExcelWriter(target, engine=engine, engine_kwargs=_excel_writer_kwargs(engine)) as writer:
             for sname, df in sheets.items():
                 df.to_excel(writer, index=False, sheet_name=sname)
 
@@ -122,7 +141,9 @@ class ExcelReportExporter:
         include_control_sheet: bool,
         engine: str,
     ) -> None:
-        with pd.ExcelWriter(target, engine=engine) as writer:
+        if len(df) > EXCEL_MAX_DATA_ROWS:
+            raise ValueError(f"El reporte supera el límite de Excel ({len(df)} filas > {EXCEL_MAX_DATA_ROWS}).")
+        with pd.ExcelWriter(target, engine=engine, engine_kwargs=_excel_writer_kwargs(engine)) as writer:
             df.to_excel(writer, index=False, sheet_name="Data")
             if include_control_sheet and control_info:
                 ctrl_df = pd.DataFrame(

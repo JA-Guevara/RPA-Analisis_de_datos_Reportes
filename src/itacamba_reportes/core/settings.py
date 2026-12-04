@@ -123,7 +123,7 @@ class EnvConfig:
     DB_NAME: str | None = _get_env("DB_NAME")
     DB_USER: str | None = _get_env("DB_USER")
     DB_PASSWORD: str | None = _get_env("DB_PASSWORD")
-    DB_DRIVER: str = _get_env("DB_DRIVER", default="SQL Server")
+    DB_DRIVER: str = _get_env("DB_DRIVER", default="auto")
     DB_TRUST_CERT: bool = _get_bool("DB_TRUST_CERT", default="yes")
 
     # SAP GUI Scripting & RPA (definidos en .env)
@@ -283,7 +283,7 @@ class EnvConfig:
         cls.DB_NAME = _get_env("DB_NAME")
         cls.DB_USER = _get_env("DB_USER")
         cls.DB_PASSWORD = _get_env("DB_PASSWORD")
-        cls.DB_DRIVER = _get_env("DB_DRIVER", default="SQL Server")
+        cls.DB_DRIVER = _get_env("DB_DRIVER", default="auto")
         cls.DB_TRUST_CERT = _get_bool("DB_TRUST_CERT", default="yes")
         cls.SAP_LOGON_PATH = str(_get_env("SAP_LOGON_PATH", default=_get_env("SAP_URL", default="")) or "").strip()
         cls.SAP_AMBIENT = str(_get_env("SAP_AMBIENT", default="") or "").strip()

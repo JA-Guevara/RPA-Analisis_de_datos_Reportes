@@ -4,9 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Itacamba Cemento S.A. · Consola de Control de Reportes & BI v3.8</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" media="print" onload="this.media='all'">
   <style>
     :root {
       color-scheme: light;
@@ -980,8 +978,8 @@
                     <label for="quick-int-modo">Periodo a procesar</label>
                     <select id="quick-int-modo" class="input" x-model="pruebaIntervalo.modo" :disabled="cronogramaActivo || ejecutando">
                       <option value="perfil">Usar fechas/modo del perfil activo</option>
-                      <option value="diaria">Hoy del mes (&lt; hoy)</option>
-                      <option value="cierre">Acumulado del mes (incluye hoy)</option>
+                      <option value="diaria">Mes actual (&lt; hoy, sin cerrar mes)</option>
+                      <option value="cierre">Acumulado del mes (incluye hoy, sin cerrar mes)</option>
                     </select>
                   </div>
                 </div>
@@ -1139,7 +1137,7 @@
       <section x-show="vista === 'fuentes'" x-cloak aria-labelledby="t-fuentes">
         <h2 id="t-fuentes" class="sr-only">Fuentes</h2>
         <div class="tabs" role="tablist">
-          <button type="button" role="tab" :aria-selected="subFuentes === 'archivos'" @click="subFuentes = 'archivos'">Archivos de Entrada (3 Rutas Físicas)</button>
+          <button type="button" role="tab" :aria-selected="subFuentes === 'archivos'" @click="subFuentes = 'archivos'">Archivos de Entrada (8 Rutas Configuradas)</button>
           <button type="button" role="tab" :aria-selected="subFuentes === 'sap'" @click="subFuentes = 'sap'">Gestión y Descargas SAP</button>
         </div>
 
@@ -1375,7 +1373,7 @@
         <div class="banner warn" x-show="variablesDe('obsoletas').length > 0" x-cloak>
           <span x-html="icono('alert')"></span>
           <div style="flex:1">
-            <b>Se detectaron <span x-text="variablesDe('obsoletas').length"></span> variable(s) obsoleta(s) de OCR/Correo/Rutas legadas</b> que ya no se utilizan (`CLICK_*`, `MAIL_*`, `DATA_PATH`, `EXPORT_PATH`, etc.).
+            <b>Se detectaron <span x-text="variablesDe('obsoletas').length"></span> variable(s) obsoleta(s) de OCR/Correo/Rutas legadas</b> que ya no se utilizan (`CLICK_*`, `MAIL_HOST/PORT/USER/PASSWORD`, `DATA_PATH`, `EXPORT_PATH`, etc.).
           </div>
           <button type="button" class="btn btn-sm btn-danger" @click="limpiarVariablesObsoletas()">Limpiar obsoletas del .env</button>
         </div>
@@ -1404,7 +1402,7 @@
                 <div>
                   <template x-if="v.esSecreto">
                     <input class="input mono" type="password" autocomplete="new-password"
-                           :placeholder="v.valorOriginal ? '•••••••• configurada' : 'Sin configurar'"
+                           :placeholder="(v.hasValue || v.valorOriginal) ? '•••••••• configurada (dejar vacío para conservar)' : 'Sin configurar'"
                            x-model="v.nuevoSecreto" :disabled="!v.activa" :aria-label="'Nuevo valor de ' + v.clave">
                   </template>
                   <template x-if="!v.esSecreto">
@@ -1595,6 +1593,13 @@
               <span class="switch"><input type="checkbox" x-model="editCfg.incluirHoy"><span></span></span>
               <span>Incluir la fecha final en una ejecución directa</span>
             </label>
+          </div>
+          <div class="field" style="grid-column: 1 / -1">
+            <label class="row" style="cursor:pointer">
+              <span class="switch"><input type="checkbox" x-model="editCfg.cerrarMes"><span></span></span>
+              <span>Cerrar mes contable al finalizar (marca período <code>CLOSED</code> y actualiza <code>HISTORIAL VENTAS.xlsx</code>)</span>
+            </label>
+            <span class="hint">Déjalo desactivado para corridas diarias, reprocesos de rango o consultas del mes anterior sin bloquear el mes.</span>
           </div>
         </div>
           </div>
@@ -2038,6 +2043,17 @@
                 <span class="sap-spec-lbl">Query ZVCSD381 · Rango 3 meses</span>
                 <span class="sap-spec-val mono" x-text="validacionConfig.sap_resolved.query_date_from + ' → ' + validacionConfig.sap_resolved.query_date_to"></span>
               </div>
+              <template x-if="validacionConfig?.period_control?.periods?.length">
+                <div class="sap-spec-item" style="grid-column:1 / -1">
+                  <span class="sap-spec-lbl">Control de períodos SQL (<code>etl_period_control</code>)</span>
+                  <div class="row" style="gap:6px; flex-wrap:wrap; margin-top:4px">
+                    <template x-for="pc in validacionConfig.period_control.periods" :key="pc.periodo">
+                      <span class="badge" :class="pc.status === 'CLOSED' ? 'b-idle' : 'b-ok'"
+                            x-text="pc.periodo + ' · ' + pc.status + (pc.is_active_month ? ' (activo)' : '')"></span>
+                    </template>
+                  </div>
+                </div>
+              </template>
               <div class="sap-spec-item">
                 <span class="sap-spec-lbl">Query · Sociedad / Disposición</span>
                 <span class="sap-spec-val mono" x-text="validacionConfig.sap_resolved.query_sociedad + ' · ' + validacionConfig.sap_resolved.query_variant"></span>
@@ -2149,7 +2165,7 @@ const DEMO = {
     { clave: 'SAP_USER', valor: 'bot_reportes', descripcion: 'Usuario SAP Scripting', categoria: 'sap', esSecreto: false, activa: true },
     { clave: 'SAP_PASSWORD', valor: 'demo', descripcion: 'Contraseña SAP', categoria: 'sap', esSecreto: true, activa: true },
     { clave: 'SAP_IDIOMA', valor: 'ES', descripcion: 'Idioma de inicio de sesión', categoria: 'sap', esSecreto: false, activa: true },
-    { clave: 'DB_SERVER', valor: '192.168.100.75:1433', descripcion: 'Servidor SQL Server (VPN requerida)', categoria: 'db', esSecreto: false, activa: true },
+    { clave: 'DB_SERVER', valor: 'SQL_SERVER_HOST:1433', descripcion: 'Servidor SQL Server (VPN requerida)', categoria: 'db', esSecreto: false, activa: true },
     { clave: 'DB_NAME', valor: 'Reportes_Itacamba', descripcion: 'Base de datos de producción', categoria: 'db', esSecreto: false, activa: true },
     { clave: 'DB_USER', valor: 'sa_bot', descripcion: 'Usuario SQL Server', categoria: 'db', esSecreto: false, activa: true },
     { clave: 'DB_PASSWORD', valor: 'demo', descripcion: 'Contraseña SQL Server', categoria: 'db', esSecreto: true, activa: true },
@@ -2291,7 +2307,7 @@ document.addEventListener('alpine:init', () => {
       { id: 'inicio', nombre: 'Inicio', corto: 'Inicio', icono: 'home', ayuda: 'Elige un perfil y ejecuta el bot.' },
       { id: 'programador', nombre: 'Programador', corto: 'Programar', icono: 'calendar', ayuda: 'Crea perfiles con sus días, periodos y horarios de ejecución.' },
       { id: 'registro', nombre: 'Registro de ejecución', corto: 'Registro', icono: 'logs', ayuda: 'Consulta mensajes, errores y detalles de las corridas.' },
-      { id: 'fuentes', nombre: 'Insumos y Fuentes', corto: 'Fuentes', icono: 'sources', ayuda: 'Archivos físicos en OneDrive (3 rutas) y gestión de descargas SAP.' },
+      { id: 'fuentes', nombre: 'Insumos y Fuentes', corto: 'Fuentes', icono: 'sources', ayuda: 'Archivos físicos en OneDrive (rutas separadas) y gestión de descargas SAP.' },
       { id: 'reportes', nombre: 'Reportes Generados', corto: 'Reportes', icono: 'reports', ayuda: 'Archivos Excel finales generados y listos para Power BI.' },
       { id: 'config', nombre: 'Configuración (.env)', corto: 'Ajustes', icono: 'settings', ayuda: 'Conexiones a SQL Server, SAP GUI, credenciales y rutas.' },
     ],
@@ -2315,7 +2331,6 @@ document.addEventListener('alpine:init', () => {
     perfilCalendarioActivoId: 'diaria',
     guardandoCalendario: false,
     guardandoPerfil: false,
-    preparacionMes: { mes: '', modo: 'copiar', confirmarReemplazo: false, tipoActivo: 'mes_actual', asignaciones: {}, fechaActiva: '', fechaDesdeManual: '', fechaHastaManual: '', horaDefault: '06:00' },
     tiposCalendario: [
       { id: 'mes_anterior', nombre: 'Mes anterior + actual', nombreCorto: 'Anterior + actual', marca: 'A', ayuda: 'Desde el primer día del mes anterior hasta el corte.' },
       { id: 'mes_actual', nombre: 'Mes actual hasta ayer', nombreCorto: 'Hasta ayer', marca: 'D', ayuda: 'Desde el día 1; excluye la fecha de ejecución por defecto.' },
@@ -2452,6 +2467,7 @@ document.addEventListener('alpine:init', () => {
       this.env = (r.env_vars || []).map(v => ({
         ...v,
         valorOriginal: v.valor,
+        hasValue: v.hasValue !== undefined ? !!v.hasValue : !!v.valor,
         activaOriginal: v.activa,
         nuevoSecreto: '',
         nueva: false,
@@ -2469,6 +2485,7 @@ document.addEventListener('alpine:init', () => {
               horaInicioVentana: p.horaInicioVentana || '08:00',
               horaFinVentana: p.horaFinVentana || '18:00',
               incluirHoy: p.incluirHoy !== undefined ? !!p.incluirHoy : p.modo === 'cierre',
+              cerrarMes: !!p.cerrarMes,
               descargarSap: p.descargarSap !== undefined ? !!p.descargarSap : (p.frecuencia !== 'manual'),
               periodoDatos: p.periodoDatos || (p.modo === 'rango' ? 'rango' : (p.modo === 'cierre' ? 'mes_anterior' : 'mes_actual')),
               mesEjecucion: p.mesEjecucion || (p.fechaHasta || hoyISO()).slice(0, 7),
@@ -2676,16 +2693,17 @@ document.addEventListener('alpine:init', () => {
       try {
         const perfil = this.configuracionActiva() || {};
         const modoSel = this.pruebaIntervalo.modo || 'perfil';
-        const modo = modoSel === 'perfil' ? (perfil.modo || 'diaria') : modoSel;
-        const incluirHoy = modoSel === 'perfil' ? !!perfil.incluirHoy : (modo === 'cierre');
+        const modoBase = modoSel === 'perfil' ? (perfil.modo || 'diaria') : modoSel;
+        const incluirHoy = modoSel === 'perfil' ? !!perfil.incluirHoy : (modoBase === 'cierre');
         const payload = {
           nombre: `Serie ${runs}x cada ${mins} min (${perfil.nombre || 'Prueba'})`,
           configuracionId: perfil.id || 'prueba_intervalo',
           intervaloMinutos: mins,
           maxCorridas: runs,
           retrasoInicialSegundos: Number(this.pruebaIntervalo.retrasoInicialSegundos ?? 10),
-          modo,
+          modo: modoBase === 'rango' ? 'rango' : 'diaria',
           incluirHoy,
+          cerrarMes: false,
           fechaDesde: perfil.fechaDesde || (hoyISO().slice(0, 7) + '-01'),
           fechaHasta: perfil.fechaHasta || hoyISO(),
           descargarSap: !!this.descargarSapAntes,
@@ -2842,327 +2860,8 @@ document.addEventListener('alpine:init', () => {
       return new Date(year, month - 1, 1).toLocaleDateString('es-BO', { month: 'long', year: 'numeric' });
     },
 
-    abrirPreparacionMes() {
-      const mes = this.calendario.mes || hoyISO().slice(0, 7);
-      const [year, month] = mes.split('-').map(Number);
-      const ultimoDia = new Date(year, month, 0).getDate();
-      this.preparacionMes = {
-        mes,
-        modo: 'copiar',
-        confirmarReemplazo: false,
-        tipoActivo: this.calendario.tipoActivo || 'mes_actual',
-        asignaciones: {},
-        fechaActiva: this.calendario.fechaActiva?.startsWith(`${mes}-`) ? this.calendario.fechaActiva : `${mes}-01`,
-        fechaDesdeManual: this.calendario.fechaDesdeManual || `${mes}-01`,
-        fechaHastaManual: this.calendario.fechaHastaManual || `${mes}-${String(ultimoDia).padStart(2, '0')}`,
-        horaDefault: this.calendario.horaEjecucionDefault || '06:00',
-      };
-      this.cargarPlantillaPreparacionMes();
-      this.dialogo = 'preparar_mes';
-    },
-
-    mesPreparacionBonito() {
-      if (!this.preparacionMes.mes) return 'sin seleccionar';
-      const [year, month] = this.preparacionMes.mes.split('-').map(Number);
-      return new Date(year, month - 1, 1).toLocaleDateString('es-BO', { month: 'long', year: 'numeric' });
-    },
-
     horaCorta(hora) {
       return hora ? `${hora.slice(0, 2)}h` : '';
-    },
-
-    diasAsignadosMes(mes) {
-      const prefix = `${mes}-`;
-      return Object.keys(this.calendario.asignaciones || {}).filter(fecha => fecha.startsWith(prefix)).length;
-    },
-
-    diasDestinoConfigurados() {
-      return this.preparacionMes?.mes ? this.diasAsignadosMes(this.preparacionMes.mes) : 0;
-    },
-
-    cantidadDiasLibres() {
-      const [year, month] = this.calendario.mes.split('-').map(Number);
-      return new Date(year, month, 0).getDate() - this.diasAsignadosMes(this.calendario.mes);
-    },
-
-    copiarAsignacionesMesVisible() {
-      if (this.preparacionMes.modo !== 'copiar' || !this.preparacionMes.mes) return {};
-      const sourceMonth = this.calendario.mes;
-      const targetMonth = this.preparacionMes.mes;
-      const [targetYear, targetMonthNumber] = targetMonth.split('-').map(Number);
-      const targetLastDay = new Date(targetYear, targetMonthNumber, 0).getDate();
-      const [sourceYear, sourceMonthNumber] = sourceMonth.split('-').map(Number);
-      const sourceLastDay = new Date(sourceYear, sourceMonthNumber, 0).getDate();
-      const copied = {};
-      Object.keys(this.calendario.asignaciones || {}).filter(fecha => fecha.startsWith(`${sourceMonth}-`)).sort().forEach(fecha => {
-        const sourceDay = Number(fecha.slice(-2));
-        const targetDay = sourceDay === sourceLastDay ? targetLastDay : Math.min(sourceDay, targetLastDay);
-        const targetDate = `${targetMonth}-${String(targetDay).padStart(2, '0')}`;
-        const assignment = this.calendario.asignaciones[fecha];
-        copied[targetDate] = typeof assignment === 'string' ? assignment : { ...assignment };
-      });
-      return copied;
-    },
-
-    cargarPlantillaPreparacionMes() {
-      const targetMonth = this.preparacionMes.mes;
-      this.preparacionMes.confirmarReemplazo = false;
-      if (!targetMonth) {
-        this.preparacionMes.asignaciones = {};
-        return;
-      }
-      const [year, month] = targetMonth.split('-').map(Number);
-      const lastDay = new Date(year, month, 0).getDate();
-      const copied = this.copiarAsignacionesMesVisible();
-      this.preparacionMes.asignaciones = Object.fromEntries(Object.entries(copied).map(([fecha, value]) => {
-        const assignment = typeof value === 'string' ? { tipo: value } : { ...value };
-        const tipo = assignment.tipo;
-        return [fecha, {
-          ...assignment,
-          incluirDia: assignment.incluirDia !== undefined ? !!assignment.incluirDia : tipo !== 'mes_actual',
-          hora: assignment.hora || this.preparacionMes.horaDefault || '06:00',
-          ...(tipo === 'rango' ? {
-            fechaDesde: assignment.fechaDesde || this.preparacionMes.fechaDesdeManual,
-            fechaHasta: assignment.fechaHasta || this.preparacionMes.fechaHastaManual,
-          } : {}),
-        }];
-      }));
-      if (!this.preparacionMes.fechaActiva?.startsWith(`${targetMonth}-`)) {
-        const assigned = Object.keys(this.preparacionMes.asignaciones).sort();
-        this.preparacionMes.fechaActiva = assigned[0] || `${targetMonth}-01`;
-      }
-      if (targetMonth === this.calendario.mes) {
-        this.preparacionMes.fechaDesdeManual = this.calendario.fechaDesdeManual || `${targetMonth}-01`;
-        this.preparacionMes.fechaHastaManual = this.calendario.fechaHastaManual || `${targetMonth}-${String(lastDay).padStart(2, '0')}`;
-      } else {
-        this.preparacionMes.fechaDesdeManual = `${targetMonth}-01`;
-        this.preparacionMes.fechaHastaManual = `${targetMonth}-${String(lastDay).padStart(2, '0')}`;
-      }
-      this.actualizarRangosPreparacion();
-    },
-
-    asignacionesParaMesPreparado() {
-      return this.preparacionMes.asignaciones || {};
-    },
-
-    previsionTipo(tipo) {
-      return Object.values(this.asignacionesParaMesPreparado()).filter(value => (typeof value === 'string' ? value : value?.tipo) === tipo).length;
-    },
-
-    previsionTotal() {
-      return Object.keys(this.asignacionesParaMesPreparado()).length;
-    },
-
-    previsionLibres() {
-      if (!this.preparacionMes.mes) return 0;
-      const [year, month] = this.preparacionMes.mes.split('-').map(Number);
-      return Math.max(0, new Date(year, month, 0).getDate() - this.previsionTotal());
-    },
-
-    celdasPreparacionMes() {
-      if (!this.preparacionMes.mes) return [];
-      const [year, month] = this.preparacionMes.mes.split('-').map(Number);
-      const days = new Date(year, month, 0).getDate();
-      const offset = (new Date(year, month - 1, 1).getDay() + 6) % 7;
-      const total = Math.ceil((offset + days) / 7) * 7;
-      const assignments = this.asignacionesParaMesPreparado();
-      return Array.from({ length: total }, (_, index) => {
-        const day = index - offset + 1;
-        if (day < 1 || day > days) return { key: `prep-${index}`, vacia: true };
-        const date = `${this.preparacionMes.mes}-${String(day).padStart(2, '0')}`;
-        const assignment = assignments[date];
-        const tipo = typeof assignment === 'string' ? assignment : assignment?.tipo;
-        const incluirDia = typeof assignment === 'object' && assignment && assignment.incluirDia !== undefined
-          ? !!assignment.incluirDia
-          : tipo !== 'mes_actual';
-        return { key: date, iso: date, dia: day, tipo, incluirDia, hora: this.horaDiaPreparacion(date), vacia: false };
-      });
-    },
-
-    seleccionarTipoPreparacion(tipo) {
-      this.preparacionMes.tipoActivo = tipo;
-    },
-
-    aplicarPresetDiasPreparacion(preset) {
-      if (!this.preparacionMes.mes) return;
-      const [year, month] = this.preparacionMes.mes.split('-').map(Number);
-      const lastDay = new Date(year, month, 0).getDate();
-      let days = [];
-      if (preset === 'primeros') days = [1, 2, 3];
-      else if (preset === 'ultimos') days = [Math.max(1, lastDay - 2), lastDay - 1, lastDay];
-      else if (preset === 'ultimo') days = [lastDay];
-      else if (preset === 'todos' || preset === 'limpiar') days = Array.from({ length: lastDay }, (_, index) => index + 1);
-      days.forEach(day => {
-        const fecha = `${this.preparacionMes.mes}-${String(day).padStart(2, '0')}`;
-        if (preset === 'limpiar' || this.preparacionMes.tipoActivo === 'libre') {
-          delete this.preparacionMes.asignaciones[fecha];
-          return;
-        }
-        const tipo = this.preparacionMes.tipoActivo;
-        this.preparacionMes.asignaciones[fecha] = {
-          tipo,
-          incluirDia: tipo === 'mes_actual' ? false : true,
-          hora: this.preparacionMes.horaDefault || '06:00',
-          ...(tipo === 'rango' ? {
-            fechaDesde: this.preparacionMes.fechaDesdeManual,
-            fechaHasta: this.preparacionMes.fechaHastaManual,
-          } : {}),
-        };
-      });
-      if (days.length) this.preparacionMes.fechaActiva = `${this.preparacionMes.mes}-${String(days[0]).padStart(2, '0')}`;
-    },
-
-    tipoDiaPreparacion() {
-      const assignment = this.preparacionMes.asignaciones?.[this.preparacionMes.fechaActiva];
-      return typeof assignment === 'string' ? assignment : (assignment?.tipo || null);
-    },
-
-    alternarDiaPreparacion(fecha) {
-      const tipo = this.preparacionMes.tipoActivo;
-      const existente = this.preparacionMes.asignaciones?.[fecha];
-      const tipoExistente = typeof existente === 'string' ? existente : existente?.tipo;
-      if (tipo === 'libre' || tipoExistente === tipo) {
-        delete this.preparacionMes.asignaciones[fecha];
-      } else {
-        this.preparacionMes.asignaciones[fecha] = {
-          tipo,
-          incluirDia: tipo === 'mes_actual' ? false : true,
-          hora: this.preparacionMes.horaDefault || '06:00',
-          ...(tipo === 'rango' ? {
-            fechaDesde: this.preparacionMes.fechaDesdeManual,
-            fechaHasta: this.preparacionMes.fechaHastaManual,
-          } : {}),
-        };
-      }
-      this.preparacionMes.fechaActiva = fecha;
-    },
-
-    incluirDiaPreparacion() {
-      const assignment = this.preparacionMes.asignaciones?.[this.preparacionMes.fechaActiva];
-      if (typeof assignment === 'object' && assignment) return !!assignment.incluirDia;
-      return this.tipoDiaPreparacion() !== 'mes_actual';
-    },
-
-    cambiarIncluirDiaPreparacion(incluirDia) {
-      const fecha = this.preparacionMes.fechaActiva;
-      const assignment = this.preparacionMes.asignaciones?.[fecha];
-      const tipo = typeof assignment === 'string' ? assignment : assignment?.tipo;
-      if (!tipo) return;
-      this.preparacionMes.asignaciones[fecha] = {
-        ...(typeof assignment === 'object' ? assignment : {}),
-        tipo,
-        incluirDia,
-        hora: this.horaDiaPreparacion(fecha),
-      };
-    },
-
-    horaDiaPreparacion(fecha = this.preparacionMes.fechaActiva) {
-      const assignment = this.preparacionMes.asignaciones?.[fecha];
-      return typeof assignment === 'object' && assignment?.hora
-        ? assignment.hora
-        : (this.preparacionMes.horaDefault || '06:00');
-    },
-
-    cambiarHoraPreparacion(hora) {
-      const fecha = this.preparacionMes.fechaActiva;
-      const assignment = this.preparacionMes.asignaciones?.[fecha];
-      const tipo = typeof assignment === 'string' ? assignment : assignment?.tipo;
-      if (!tipo || !/^\d{2}:\d{2}$/.test(hora)) return;
-      this.preparacionMes.asignaciones[fecha] = {
-        ...(typeof assignment === 'object' ? assignment : {}),
-        tipo,
-        hora,
-      };
-    },
-
-    aplicarHoraATodos() {
-      const hora = this.preparacionMes.horaDefault || '06:00';
-      Object.entries(this.preparacionMes.asignaciones || {}).forEach(([fecha, value]) => {
-        const assignment = typeof value === 'string' ? { tipo: value } : { ...value };
-        assignment.hora = hora;
-        if (assignment.tipo === 'rango') {
-          assignment.fechaDesde = this.preparacionMes.fechaDesdeManual;
-          assignment.fechaHasta = this.preparacionMes.fechaHastaManual;
-        }
-        this.preparacionMes.asignaciones[fecha] = assignment;
-      });
-      this.avisar(`Hora ${hora} aplicada a todos los días asignados del borrador.`, 'info');
-    },
-
-    actualizarRangosPreparacion() {
-      Object.values(this.preparacionMes.asignaciones || {}).forEach(assignment => {
-        if (assignment && typeof assignment === 'object' && assignment.tipo === 'rango') {
-          assignment.fechaDesde = this.preparacionMes.fechaDesdeManual;
-          assignment.fechaHasta = this.preparacionMes.fechaHastaManual;
-        }
-      });
-    },
-
-    etiquetaCeldaPreparacion(celda) {
-      if (!celda.tipo) return `${this.fechaBonita(celda.iso)} · Día libre`;
-      return `${this.fechaBonita(celda.iso)} · ${this.nombreTipo(celda.tipo)} · ${celda.hora} · ${celda.incluirDia ? 'incluye' : 'excluye'} el día de ejecución`;
-    },
-
-    rangoPreparacionInvalido() {
-      const tieneRango = Object.values(this.preparacionMes.asignaciones || {}).some(value => (typeof value === 'string' ? value : value?.tipo) === 'rango');
-      if (!tieneRango) return false;
-      const desde = this.preparacionMes.fechaDesdeManual;
-      const hasta = this.preparacionMes.fechaHastaManual;
-      return !desde || !hasta || !/^\d{4}-\d{2}-\d{2}$/.test(desde) || !/^\d{4}-\d{2}-\d{2}$/.test(hasta) || desde > hasta;
-    },
-
-    horariosPreparacionInvalidos() {
-      if (!/^\d{2}:\d{2}$/.test(this.preparacionMes.horaDefault || '')) return true;
-      return Object.values(this.preparacionMes.asignaciones || {}).some(value => {
-        const assignment = typeof value === 'string' ? { tipo: value } : value;
-        return !!assignment?.tipo && !/^\d{2}:\d{2}$/.test(assignment.hora || this.preparacionMes.horaDefault);
-      });
-    },
-
-    async confirmarPreparacionMes() {
-      if (this.guardandoCalendario) return;
-      const targetMonth = this.preparacionMes.mes;
-      if (!targetMonth || this.rangoPreparacionInvalido() || this.horariosPreparacionInvalidos()) return;
-      if (this.diasDestinoConfigurados() > 0 && !this.preparacionMes.confirmarReemplazo) return;
-      const previousCalendar = JSON.parse(JSON.stringify(this.calendario));
-      const perfil = this.configuracionActiva();
-      const previousProfile = JSON.parse(JSON.stringify(perfil));
-      const prefix = `${targetMonth}-`;
-      this.calendario.asignaciones = { ...(this.calendario.asignaciones || {}) };
-      Object.keys(this.calendario.asignaciones || {}).filter(fecha => fecha.startsWith(prefix)).forEach(fecha => delete this.calendario.asignaciones[fecha]);
-      Object.entries(this.asignacionesParaMesPreparado()).forEach(([fecha, assignment]) => {
-        this.calendario.asignaciones[fecha] = typeof assignment === 'string' ? assignment : { ...assignment };
-      });
-      this.calendario.mes = targetMonth;
-      const assignedDates = Object.keys(this.calendario.asignaciones).filter(fecha => fecha.startsWith(prefix)).sort();
-      this.calendario.fechaActiva = this.preparacionMes.fechaActiva?.startsWith(`${targetMonth}-`) ? this.preparacionMes.fechaActiva : (assignedDates[0] || `${targetMonth}-01`);
-      this.calendario.tipoActivo = this.preparacionMes.tipoActivo === 'libre' ? (this.calendario.tipoActivo || 'mes_actual') : this.preparacionMes.tipoActivo;
-      this.calendario.fechaDesdeManual = this.preparacionMes.fechaDesdeManual;
-      this.calendario.fechaHastaManual = this.preparacionMes.fechaHastaManual;
-      this.calendario.horaEjecucionDefault = this.preparacionMes.horaDefault || '06:00';
-      this.calendario.id = perfil.id;
-      if (perfil.modo !== 'rango') {
-        perfil.mesEjecucion = targetMonth;
-        this.actualizarPeriodoPerfil(perfil);
-      }
-      this.guardandoCalendario = true;
-      let saved = false;
-      try {
-        const profileSaved = await this.guardarPerfilesEjecucion();
-        saved = profileSaved && await this.guardarCalendarioEjecucion();
-      } finally {
-        this.guardandoCalendario = false;
-      }
-      if (!saved) {
-        this.calendario = previousCalendar;
-        this.configuraciones = this.configuraciones.map(item => item.id === previousProfile.id ? previousProfile : item);
-        this.calendariosPerfiles[previousProfile.id] = this.clonarCalendario(previousCalendar);
-        await this.guardarPerfilesEjecucion();
-        this.avisar('No se pudo guardar el mes y sus reglas. La configuración anterior sigue activa.', 'error');
-        return;
-      }
-      this.dialogo = null;
-      this.avisar(`${this.mesBonito()} guardado. El calendario ya muestra la configuración aplicada.`, 'success');
     },
 
     celdasCalendario() {
@@ -3285,13 +2984,12 @@ document.addEventListener('alpine:init', () => {
     configuracionEjecucionActiva() {
       const perfil = this.configuracionActiva();
       if (!perfil || !perfil.id) return null;
-      const modo = perfil.modo === 'rango'
-        ? 'rango'
-        : (perfil.modo === 'cierre' || perfil.periodoDatos === 'mes_anterior' ? 'cierre' : 'diaria');
+      const modo = perfil.modo === 'rango' ? 'rango' : 'diaria';
       return {
         ...perfil,
         modo,
         incluirHoy: !!perfil.incluirHoy,
+        cerrarMes: !!perfil.cerrarMes,
       };
     },
 
@@ -3321,14 +3019,17 @@ document.addEventListener('alpine:init', () => {
       const tipo = this.tipoDiaActivo();
       if (!perfil?.id || !tipo) return null;
       const rango = this.rangoParaFecha(fecha, tipo, this.incluirDiaSeleccionado());
+      const rawAsg = this.calendario?.asignaciones?.[fecha];
+      const cerrarMes = typeof rawAsg === 'object' && rawAsg?.cerrarMes !== undefined ? !!rawAsg.cerrarMes : !!perfil.cerrarMes;
       return {
         ...perfil,
         nombre: `${perfil.nombre} · ${this.fechaBonita(fecha)}`,
-        modo: tipo === 'rango' ? 'rango' : (tipo === 'mes_actual' ? 'diaria' : 'cierre'),
+        modo: tipo === 'rango' ? 'rango' : 'diaria',
         periodoDatos: tipo === 'mes_anterior' ? 'mes_anterior' : (tipo === 'rango' ? 'rango' : 'mes_actual'),
         fechaDesde: rango.fechaDesde,
         fechaHasta: rango.fechaHasta,
         incluirHoy: !!rango.incluirDia,
+        cerrarMes,
         configuracionId: `${perfil.id}:${fecha}`,
       };
     },
@@ -3458,6 +3159,7 @@ document.addEventListener('alpine:init', () => {
         this.editCfg.mesEjecucion = this.editCfg.mesEjecucion || (this.editCfg.fechaHasta || hoyISO()).slice(0, 7);
         this.editCfg.diasMes = Array.isArray(this.editCfg.diasMes) ? this.editCfg.diasMes : Array.from({ length: 31 }, (_, i) => i + 1);
         this.editCfg.descargarSap = this.editCfg.descargarSap !== undefined ? !!this.editCfg.descargarSap : (this.editCfg.frecuencia !== 'manual');
+        this.editCfg.cerrarMes = !!this.editCfg.cerrarMes;
         this.editCfg.esNueva = false;
       } else {
         this.editCfg = {
@@ -3466,6 +3168,7 @@ document.addEventListener('alpine:init', () => {
           descripcion: 'Rutina mensual de reportes.',
           modo: 'diaria',
           incluirHoy: false,
+          cerrarMes: false,
           descargarSap: true,
           frecuencia: 'diaria',
           horaFija: '06:00',
@@ -3819,7 +3522,7 @@ document.addEventListener('alpine:init', () => {
         return;
       }
       this.editCfg.periodoDatos = tipo === 'mes_anterior' ? 'mes_anterior' : 'mes_actual';
-      this.editCfg.modo = tipo === 'mes_actual' ? 'diaria' : 'cierre';
+      this.editCfg.modo = tipo === 'cierre' ? 'cierre' : 'diaria';
       this.editCfg.incluirHoy = tipo === 'cierre';
       this.actualizarPeriodoPerfil(this.editCfg);
     },
@@ -4416,6 +4119,9 @@ document.addEventListener('alpine:init', () => {
         this.avisar('Revisa el rango: la fecha inicial debe ser anterior o igual a la fecha final.', 'warn');
         return;
       }
+      if (cfg.cerrarMes && !window.confirm('Estás a punto de CERRAR el mes contable (quedará marcado como CLOSED) y actualizar HISTORIAL VENTAS.xlsx. ¿Deseas continuar?')) {
+        return;
+      }
       this.estado = {
         step_statuses: { 1: 'running', 2: 'pending', 3: 'pending', 4: 'pending', 5: 'pending', 6: 'pending' },
         step_times: {},
@@ -4434,6 +4140,7 @@ document.addEventListener('alpine:init', () => {
         fechaDesde: cfg.fechaDesde,
         fechaHasta: cfg.fechaHasta,
         incluirHoy: cfg.incluirHoy,
+        cerrarMes: !!cfg.cerrarMes,
         descargarSap: !!this.descargarSapAntes,
         configuracionId: cfg.configuracionId || cfg.id,
       };
@@ -4794,6 +4501,7 @@ document.addEventListener('alpine:init', () => {
         activa: true,
         activaOriginal: true,
         valorOriginal: '',
+        hasValue: !!b.valor,
         nueva: true,
       });
       this.dialogo = null;
@@ -4808,7 +4516,8 @@ document.addEventListener('alpine:init', () => {
     payloadEnv() {
       return this.env.map(v => ({
         clave: v.clave,
-        valor: v.esSecreto ? (v.nuevoSecreto !== '' ? v.nuevoSecreto : v.valorOriginal) : v.valor,
+        valor: v.esSecreto ? (v.nuevoSecreto !== '' ? v.nuevoSecreto : '') : v.valor,
+        mantenerSecreto: !!(v.esSecreto && v.nuevoSecreto === '' && (v.hasValue || v.valorOriginal !== '')),
         descripcion: v.descripcion || '',
         categoria: v.categoria || 'custom',
         esSecreto: !!v.esSecreto,
@@ -4821,6 +4530,7 @@ document.addEventListener('alpine:init', () => {
         this.env = this.env.map(v => ({
           ...v,
           valorOriginal: v.esSecreto ? (v.nuevoSecreto || v.valorOriginal) : v.valor,
+          hasValue: v.esSecreto ? !!(v.nuevoSecreto || v.hasValue || v.valorOriginal) : !!v.valor,
           activaOriginal: v.activa,
           nuevoSecreto: '',
           nueva: false,
@@ -4892,6 +4602,6 @@ document.addEventListener('alpine:init', () => {
   }));
 });
 </script>
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/alpinejs/3.14.9/cdn.min.js"></script>
+<script defer src="vendor/alpine.min.js"></script>
 </body>
 </html>

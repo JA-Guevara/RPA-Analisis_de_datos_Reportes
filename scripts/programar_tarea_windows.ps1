@@ -3,7 +3,7 @@ param(
     [string]$Accion = "estado",
     [string]$NombreTarea = "Itacamba-Reportes-Diario",
     [string]$Hora = "06:00",
-    [switch]$ConSap = $true
+    [bool]$ConSap = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,8 +22,9 @@ switch ($Accion) {
     "instalar" {
         $Action = New-ScheduledTaskAction -Execute $PythonExe -Argument $ArgsCli -WorkingDirectory $RepoDir
         $Trigger = New-ScheduledTaskTrigger -Daily -At $Hora
-        $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-        Register-ScheduledTask -TaskName $NombreTarea -Action $Action -Trigger $Trigger -Settings $Settings -Description "Ejecucion diaria automatizada del bot Itacamba Reportes ($ArgsCli)" -Force | Out-Null
+        $Principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+        $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+        Register-ScheduledTask -TaskName $NombreTarea -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description "Ejecucion diaria automatizada del bot Itacamba Reportes ($ArgsCli)" -Force | Out-Null
         Write-Host "[OK] Tarea '$NombreTarea' registrada diariamente a las $Hora -> $PythonExe $ArgsCli"
     }
     "estado" {

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, timedelta
 from pathlib import Path
 from sqlalchemy import text
 
@@ -23,10 +23,14 @@ def resolve_dia_corte(
     if corte_fecha:
         c_str = corte_fecha if isinstance(corte_fecha, str) else corte_fecha.strftime("%Y-%m-%d")
         c_dt = date.fromisoformat(c_str)
-        return c_dt.day + 1 if (incluir_hasta or is_fin_de_mes) else c_dt.day
+        if incluir_hasta or is_fin_de_mes:
+            return c_dt.day + 1
+        last_included = c_dt - timedelta(days=1)
+        return last_included.day + 1
     if is_fin_de_mes:
         return 32
-    return datetime.now().day
+    last_included = date.today() - timedelta(days=1)
+    return last_included.day + 1
 
 
 def transform_despacho_mes(

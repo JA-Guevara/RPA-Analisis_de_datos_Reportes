@@ -58,15 +58,20 @@ def ingest_query() -> int:
     reader = FastExcelReader(QUERY_SPEC, EnvConfig.require_query_path())
     df = reader.read_raw()
 
-    # Columnas centro_origen / centro_destino: normalizacion de centros SAP
+    # Columnas centro_origen / centro_destino: normalizacion de centros SAP preservando vacios como NULL
     for col in ("centro_origen", "centro_destino"):
         if col in df.columns:
-            df[col] = df[col].astype(str).str.replace("#", "0").str.strip()
+            s = df[col].astype("string").str.replace("#", "0", regex=False).str.strip()
+            s = s.mask(s.isin(["", "nan", "None", "<NA>"]))
+            df[col] = s.astype(object).where(s.notna(), None)
 
     # Identificadores numericos SAP (BigInteger) con alerta ante valores corruptos
     for col in ("nro_pedido", "cod_material", "cod_destinatario", "cod_pagador"):
         if col in df.columns:
             df[col] = coerce_numeric_series(df[col], col, context="query", as_int=True, fill_zero=True)
+
+    if "nro_factura" in df.columns:
+        df["nro_factura"] = coerce_numeric_series(df["nro_factura"], "nro_factura", context="query", as_int=True, fill_zero=False)
 
     # Metricas decimales (Numeric(18, 4))
     for col in ("cantidad_ton", "precio_pedido"):

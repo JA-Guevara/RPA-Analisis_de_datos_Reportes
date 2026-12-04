@@ -53,7 +53,7 @@ def upgrade() -> None:
     sa.Column('nro_pedido', sa.BigInteger(), nullable=True),
     sa.Column('cod_destinatario', sa.BigInteger(), nullable=True),
     sa.Column('nom_destinatario', sa.String(length=200), nullable=True),
-    sa.Column('poblacion', sa.String(length=100), nullable=True),
+    sa.Column('poblacion', sa.String(length=200), nullable=True),
     sa.Column('incoterm', sa.String(length=20), nullable=True),
     sa.Column('clase_doc_ventas', sa.String(length=50), nullable=True),
     sa.Column('centro_destino', sa.String(length=20), nullable=True),
@@ -85,12 +85,12 @@ def upgrade() -> None:
     sa.Column('producto', sa.String(length=200), nullable=True),
     sa.Column('centro_distribucion', sa.String(length=100), nullable=True),
     sa.Column('link', sa.String(length=200), nullable=True),
-    sa.Column('provincia', sa.String(length=100), nullable=True),
+    sa.Column('provincia', sa.String(length=200), nullable=True),
     sa.Column('semana_anio', sa.Integer(), nullable=True),
     sa.Column('traslados', sa.BigInteger(), nullable=True),
     sa.Column('zona_descarga', sa.String(length=100), nullable=True),
     sa.Column('cd', sa.String(length=20), nullable=True),
-    sa.Column('localidad', sa.String(length=100), nullable=True),
+    sa.Column('localidad', sa.String(length=200), nullable=True),
     sa.Column('tipo_venta', sa.String(length=50), nullable=True),
     sa.Column('vendedor', sa.String(length=150), nullable=True),
     sa.Column('desarrollador', sa.String(length=150), nullable=True),
@@ -232,6 +232,7 @@ def upgrade() -> None:
     sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
     sa.PrimaryKeyConstraint('id')
     )
+    op.create_index('ix_int_gd20_anio_mes', 'int_gd20', ['anio', 'mes'], unique=False)
     op.create_index('ix_int_gd20_destinatario', 'int_gd20', ['destinatario'], unique=False)
     op.create_index('ix_int_gd20_documento_comercial', 'int_gd20', ['documento_comercial'], unique=False)
     op.create_index('ix_int_gd20_fe_contabilizacion', 'int_gd20', ['fe_contabilizacion'], unique=False)
@@ -266,12 +267,13 @@ def upgrade() -> None:
     sa.Column('despacho_t', sa.Numeric(precision=18, scale=4), nullable=True),
     sa.Column('traslados_t', sa.Numeric(precision=18, scale=4), nullable=True),
     sa.Column('centro_distribucion', sa.String(length=100), nullable=True),
-    sa.Column('localidad', sa.String(length=100), nullable=True),
+    sa.Column('localidad', sa.String(length=200), nullable=True),
     sa.Column('departamento', sa.String(length=100), nullable=True),
     sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
     sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
     sa.PrimaryKeyConstraint('id')
     )
+    op.create_index('ix_int_query_anio_mes', 'int_query', ['anio', 'mes'], unique=False)
     op.create_index('ix_int_query_destinatario', 'int_query', ['cod_destinatario'], unique=False)
     op.create_index('ix_int_query_fecha', 'int_query', ['dia'], unique=False)
     op.create_index('ix_int_query_pedido', 'int_query', ['nro_pedido'], unique=False)
@@ -486,9 +488,9 @@ def upgrade() -> None:
     sa.Column('ejercicio', sa.String(length=10), nullable=True),
     sa.Column('sociedad', sa.String(length=10), nullable=True),
     sa.Column('organizacion_ventas', sa.String(length=10), nullable=True),
-    sa.Column('centro', sa.String(length=10), nullable=True),
-    sa.Column('division', sa.String(length=10), nullable=True),
-    sa.Column('oficina_ventas', sa.String(length=10), nullable=True),
+    sa.Column('centro', sa.String(length=20), nullable=True),
+    sa.Column('division', sa.String(length=20), nullable=True),
+    sa.Column('oficina_ventas', sa.String(length=20), nullable=True),
     sa.Column('canal_distribucion', sa.String(length=10), nullable=True),
     sa.Column('sector', sa.String(length=10), nullable=True),
     sa.Column('numero_cuenta', sa.BigInteger(), nullable=True),
@@ -499,18 +501,18 @@ def upgrade() -> None:
     sa.Column('clave_pais_region', sa.String(length=10), nullable=True),
     sa.Column('region', sa.String(length=10), nullable=True),
     sa.Column('poblacion', sa.String(length=100), nullable=True),
-    sa.Column('grupo_vendedores', sa.String(length=10), nullable=True),
+    sa.Column('grupo_vendedores', sa.String(length=20), nullable=True),
     sa.Column('cliente', sa.BigInteger(), nullable=True),
     sa.Column('emisor_orden', sa.BigInteger(), nullable=True),
     sa.Column('customer_bill_to', sa.BigInteger(), nullable=True),
     sa.Column('customer_rebate', sa.BigInteger(), nullable=True),
     sa.Column('grupo_clientes_2', sa.String(length=10), nullable=True),
-    sa.Column('atributo_6', sa.String(length=10), nullable=True),
-    sa.Column('atributo_7', sa.String(length=10), nullable=True),
-    sa.Column('atributo_10', sa.String(length=10), nullable=True),
-    sa.Column('clase_factura', sa.String(length=10), nullable=True),
+    sa.Column('atributo_6', sa.String(length=20), nullable=True),
+    sa.Column('atributo_7', sa.String(length=20), nullable=True),
+    sa.Column('atributo_10', sa.String(length=20), nullable=True),
+    sa.Column('clase_factura', sa.String(length=20), nullable=True),
     sa.Column('nombre_usuario', sa.String(length=50), nullable=True),
-    sa.Column('texto', sa.String(length=200), nullable=True),
+    sa.Column('texto', sa.String(length=250), nullable=True),
     sa.Column('numero_documento', sa.BigInteger(), nullable=True),
     sa.Column('cantidad', sa.Numeric(precision=18, scale=4), nullable=True),
     sa.Column('moneda_sociedad', sa.Numeric(precision=18, scale=4), nullable=True),
@@ -525,10 +527,10 @@ def upgrade() -> None:
     sa.Column('clave_moneda_fuerte', sa.String(length=10), nullable=True),
     sa.Column('numero_doc_referencia', sa.BigInteger(), nullable=True),
     sa.Column('numero_documento_2', sa.BigInteger(), nullable=True),
-    sa.Column('incoterms', sa.String(length=10), nullable=True),
-    sa.Column('incoterms_parte_2', sa.String(length=50), nullable=True),
-    sa.Column('clase_documento', sa.String(length=10), nullable=True),
-    sa.Column('cond_pago', sa.String(length=10), nullable=True),
+    sa.Column('incoterms', sa.String(length=20), nullable=True),
+    sa.Column('incoterms_parte_2', sa.String(length=100), nullable=True),
+    sa.Column('clase_documento', sa.String(length=20), nullable=True),
+    sa.Column('cond_pago', sa.String(length=20), nullable=True),
     sa.Column('dias_1', sa.Integer(), nullable=True),
     sa.Column('numero_transporte', sa.BigInteger(), nullable=True),
     sa.Column('e', sa.String(length=10), nullable=True),
@@ -538,6 +540,7 @@ def upgrade() -> None:
     )
     op.create_index('ix_stg_gd20_cliente', 'stg_gd20', ['cliente'], unique=False)
     op.create_index('ix_stg_gd20_documento_comercial', 'stg_gd20', ['documento_comercial'], unique=False)
+    op.create_index('ix_stg_gd20_fe_contabilizacion', 'stg_gd20', ['fe_contabilizacion'], unique=False)
     op.create_table('stg_proyeccion',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('gerencia', sa.String(length=100), nullable=True),
@@ -644,6 +647,7 @@ def downgrade() -> None:
     op.drop_index('ix_stg_proy_dia', table_name='stg_proyeccion')
     op.drop_index('ix_stg_proy_cliente', table_name='stg_proyeccion')
     op.drop_table('stg_proyeccion')
+    op.drop_index('ix_stg_gd20_fe_contabilizacion', table_name='stg_gd20')
     op.drop_index('ix_stg_gd20_documento_comercial', table_name='stg_gd20')
     op.drop_index('ix_stg_gd20_cliente', table_name='stg_gd20')
     op.drop_table('stg_gd20')
@@ -679,11 +683,13 @@ def downgrade() -> None:
     op.drop_index('ix_int_query_pedido', table_name='int_query')
     op.drop_index('ix_int_query_fecha', table_name='int_query')
     op.drop_index('ix_int_query_destinatario', table_name='int_query')
+    op.drop_index('ix_int_query_anio_mes', table_name='int_query')
     op.drop_table('int_query')
     op.drop_index('ix_int_gd20_pagador', table_name='int_gd20')
     op.drop_index('ix_int_gd20_fe_contabilizacion', table_name='int_gd20')
     op.drop_index('ix_int_gd20_documento_comercial', table_name='int_gd20')
     op.drop_index('ix_int_gd20_destinatario', table_name='int_gd20')
+    op.drop_index('ix_int_gd20_anio_mes', table_name='int_gd20')
     op.drop_table('int_gd20')
     op.drop_index('ix_int_despacho_mes_fecha', table_name='int_despacho_mes')
     op.drop_index('ix_int_despacho_mes_cliente', table_name='int_despacho_mes')

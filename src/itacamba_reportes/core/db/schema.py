@@ -80,6 +80,9 @@ def sync_table_indexes() -> None:
     for table_name, model_cls in (
         ("int_ventas_bi", SalesBiIntModel),
         ("int_despacho_bi", DispatchBiIntModel),
+        ("int_query", QueryIntModel),
+        ("int_gd20", Gd20IntModel),
+        ("stg_gd20", Gd20StgModel),
     ):
         if not insp.has_table(table_name):
             continue
@@ -195,3 +198,12 @@ def drop_all_tables(reset_state: bool = True) -> list[str]:
         clear_pipeline_state()
     logger.info("Tablas eliminadas exitosamente (%d tablas): %s", len(dropped), dropped)
     return dropped
+
+
+def reset_db_from_scratch(reset_state: bool = True) -> dict[str, object]:
+    dropped = drop_all_tables(reset_state=reset_state)
+    upgrade_db(reset_alembic=False)
+    return {
+        "dropped_tables": dropped,
+        "revision": head_revision(),
+    }

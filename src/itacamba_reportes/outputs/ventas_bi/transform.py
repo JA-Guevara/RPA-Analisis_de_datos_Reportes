@@ -8,6 +8,7 @@ from sqlalchemy.engine import Engine
 from itacamba_reportes.core.audit.period_control import (
     ensure_period_writable,
     infer_dominant_period,
+    mark_historial_export_needed,
     prepare_period_transition,
     update_open_period_metrics,
 )
@@ -97,6 +98,20 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
 
     target_anio, target_mes = period
     with active_eng.connect() as conn:
+        distinct_periods = [
+            (int(r[0]), int(r[1]))
+            for r in conn.execute(
+                text("SELECT DISTINCT anio, mes FROM [int_gd20] WHERE anio IS NOT NULL AND mes IS NOT NULL ORDER BY anio, mes")
+            ).fetchall()
+        ]
+        other_periods = [(y, m) for (y, m) in distinct_periods if (y, m) != (target_anio, target_mes)]
+        if other_periods:
+            logger.warning(
+                "int_gd20 contiene múltiples períodos (%s); se procesará solo el mes dominante %04d-%02d.",
+                ", ".join(f"{y:04d}-{m:02d}" for y, m in distinct_periods),
+                target_anio,
+                target_mes,
+            )
         stats = conn.execute(
             text(
                 "SELECT COUNT(*), "
@@ -115,9 +130,10 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
     tot_vol = float(stats[1] or 0.0) if stats else 0.0
     tot_ing = float(stats[2] or 0.0) if stats else 0.0
 
-    # Promociona meses abiertos previos a CLOSED y valida que el mes destino este abierto
-    prepare_period_transition(target_anio, target_mes, is_closure=is_closure, eng=active_eng)
+    # Verifica candado CLOSED y ejecuta reemplazo + promocion + metricas dentro de la misma transaccion
+    ensure_period_writable(target_anio, target_mes, eng=active_eng)
 
+    promoted_prev: tuple[int, int] | None = None
     with active_eng.begin() as conn:
         ensure_period_writable(target_anio, target_mes, conn=conn)
         conn.execute(
@@ -125,8 +141,17 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
             {"y": target_anio, "m": target_mes},
         )
         _insert_ventas_bi_sql(conn, target_anio, target_mes)
+        promoted_prev = prepare_period_transition(
+            target_anio,
+            target_mes,
+            is_closure=is_closure,
+            conn=conn,
+            defer_historial_mark=True,
+        )
+        update_open_period_metrics(target_anio, target_mes, conn=conn)
 
-    update_open_period_metrics(target_anio, target_mes, eng=active_eng)
+    if promoted_prev is not None:
+        mark_historial_export_needed(promoted_prev)
 
     logger.info(
         "VENTAS BI (%04d-%02d) actualizado en int_ventas_bi: %d filas | vol_gd20=%.2f t | ingreso_bruto=%.2f en %.2fs",
@@ -138,6 +163,3 @@ def transform_ventas_bi_month(force_rebuild: bool = False, is_closure: bool = Fa
         perf_counter() - t0,
     )
     return rows
-
-
-upsert_ventas_bi_scd2 = transform_ventas_bi_month

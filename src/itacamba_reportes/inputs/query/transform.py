@@ -29,12 +29,6 @@ def transform_query(
     incluir_hasta: bool = False,
 ) -> int:
     logger.info("Transformando stg_query -> int_query en BD...")
-    from itacamba_reportes.core.db.schema import sync_table_columns
-    try:
-        sync_table_columns()
-    except Exception as exc:
-        logger.warning("No se pudo verificar o sincronizar columnas de int_query: %s", exc)
-
     sql_script = SQL_PATH.read_text(encoding="utf-8")
 
     end_bound = _resolve_end_bound(corte_fecha, incluir_hasta or is_fin_de_mes)

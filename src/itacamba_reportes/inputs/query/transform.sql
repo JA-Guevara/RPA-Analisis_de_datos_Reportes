@@ -5,6 +5,15 @@
 
 TRUNCATE TABLE [int_query];
 
+WITH ref_ruta AS (
+    SELECT
+        codigo_ruta,
+        localidad,
+        departamento,
+        ROW_NUMBER() OVER (PARTITION BY UPPER(LTRIM(RTRIM(codigo_ruta))) ORDER BY id) AS rn
+    FROM [int_ref_ruta]
+    WHERE codigo_ruta IS NOT NULL AND LTRIM(RTRIM(codigo_ruta)) <> ''
+)
 INSERT INTO [int_query] (
     fecha_salida,
     dia,
@@ -109,7 +118,7 @@ CROSS APPLY (
         ELSE q.fecha_salida 
     END AS fecha_efectiva
 ) f_calc
-LEFT JOIN [int_ref_ruta] r ON r.codigo_ruta = q.cod_ruta
+LEFT JOIN ref_ruta r ON UPPER(LTRIM(RTRIM(r.codigo_ruta))) = UPPER(LTRIM(RTRIM(q.cod_ruta))) AND r.rn = 1
 LEFT JOIN [int_cartera] c_dest ON c_dest.cliente = q.cod_destinatario
 WHERE f_calc.fecha_efectiva IS NOT NULL
   /* OUTER_CUTOFF_FILTER */

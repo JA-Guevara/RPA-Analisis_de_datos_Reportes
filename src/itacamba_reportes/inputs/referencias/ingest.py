@@ -136,7 +136,19 @@ def ingest_referencias() -> dict[str, int]:
         elif model == MaterialRefModel and "codigo" in df.columns:
             df["codigo"] = pd.to_numeric(df["codigo"], errors="coerce").fillna(0).astype("int64")
         elif model == CenterRefModel and "codigo_sap_cliente" in df.columns:
-            df["codigo_sap_cliente"] = pd.to_numeric(df["codigo_sap_cliente"], errors="coerce").fillna(0).astype("int64")
+            df["codigo_sap_cliente"] = pd.to_numeric(df["codigo_sap_cliente"], errors="coerce").round(0).astype("Int64")
+        elif model == RouteRefModel and "codigo_ruta" in df.columns:
+            df["codigo_ruta"] = df["codigo_ruta"].where(df["codigo_ruta"].notna(), None)
+            df["_norm_ruta"] = df["codigo_ruta"].fillna("").astype(str).str.strip().str.upper()
+            df = df.loc[df["_norm_ruta"].ne("")].copy()
+            dup_count = int(df.duplicated(subset=["_norm_ruta"], keep="first").sum())
+            if dup_count > 0:
+                logger.warning(
+                    "REFERENCIAS (Rutas): se eliminaron %d registro(s) duplicado(s) por codigo_ruta para evitar fan-out en int_query.",
+                    dup_count,
+                )
+                df = df.drop_duplicates(subset=["_norm_ruta"], keep="first")
+            df = df.drop(columns=["_norm_ruta"])
 
         prepared_batches.append((model, df))
 

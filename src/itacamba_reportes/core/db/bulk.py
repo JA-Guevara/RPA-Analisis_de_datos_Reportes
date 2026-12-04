@@ -5,6 +5,7 @@ import math
 from time import perf_counter
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -20,13 +21,18 @@ DEFAULT_CHUNK_SIZE = 10_000
 def _normalize_dbapi_val(v: Any) -> Any:
     if v is None or v is pd.NA or v is pd.NaT:
         return None
-    if isinstance(v, float) and math.isnan(v):
-        return None
     if isinstance(v, pd.Timestamp):
         return None if pd.isna(v) else v.to_pydatetime()
     if hasattr(v, "item"):
-        return v.item()
+        v = v.item()
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
     return v
+
+
+def _adaptive_chunk_size(df: pd.DataFrame) -> int:
+    cols = max(1, len(df.columns))
+    return max(1000, min(DEFAULT_CHUNK_SIZE, 100_000 // cols))
 
 
 def _fast_executemany_mssql(conn: Connection, table: str, df: pd.DataFrame, chunk_size: int) -> bool:
@@ -56,15 +62,17 @@ def _fast_executemany_mssql(conn: Connection, table: str, df: pd.DataFrame, chun
 
 
 def _insert_into_conn(conn: Connection, eng: Engine, table: str, df: pd.DataFrame) -> None:
-    if eng.dialect.name == "mssql" and _fast_executemany_mssql(conn, table, df, DEFAULT_CHUNK_SIZE):
+    chunk_size = _adaptive_chunk_size(df)
+    if eng.dialect.name == "mssql" and _fast_executemany_mssql(conn, table, df, chunk_size):
         return
-    clean_df = df.where(pd.notnull(df), None)
+    clean_df = df.replace([np.inf, -np.inf], np.nan)
+    clean_df = clean_df.where(pd.notnull(clean_df), None)
     clean_df.to_sql(
         table,
         conn,
         if_exists="append",
         index=False,
-        chunksize=DEFAULT_CHUNK_SIZE,
+        chunksize=chunk_size,
         method=None,
     )
 

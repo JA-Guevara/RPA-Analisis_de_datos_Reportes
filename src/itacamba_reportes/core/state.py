@@ -3,12 +3,25 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
-from itacamba_reportes.core.settings import STATE_PATH
+from itacamba_reportes.core.settings import EnvConfig, STATE_PATH
 
 logger = logging.getLogger(__name__)
+_STATE_LOCK = threading.Lock()
+
+
+def _current_db_fingerprint() -> str:
+    raw = "|".join([
+        str(EnvConfig.DB_SERVER or ""),
+        str(EnvConfig.DB_NAME or ""),
+        str(bool(EnvConfig.DATABASE_URL)),
+    ])
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def compute_file_signature(path: Path) -> dict[str, Any]:
@@ -32,6 +45,7 @@ def compute_file_signature(path: Path) -> dict[str, Any]:
         "size": stat.st_size,
         "mtime": stat.st_mtime,
         "hash": quick_hash,
+        "db": _current_db_fingerprint(),
     }
 
 
@@ -85,17 +99,26 @@ def load_pipeline_state() -> dict[str, Any]:
 
 def save_pipeline_state(state: dict[str, Any]) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = STATE_PATH.with_name(f".~{uuid.uuid4().hex[:8]}_{STATE_PATH.name}")
     try:
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
+        with _STATE_LOCK:
+            tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(tmp_path, STATE_PATH)
     except Exception as exc:
         logger.warning("No se pudo guardar pipeline_state.json: %s", exc)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
 
 
 def has_file_changed(key: str, file_path: Path) -> bool:
     if not file_path.exists():
         return True
-    state = load_pipeline_state()
+    with _STATE_LOCK:
+        state = load_pipeline_state()
     stored_sig = state.get("files", {}).get(key)
     if not stored_sig:
         return True
@@ -106,11 +129,25 @@ def has_file_changed(key: str, file_path: Path) -> bool:
 def save_file_signature(key: str, file_path: Path) -> None:
     if not file_path.exists():
         return
-    state = load_pipeline_state()
-    if "files" not in state:
-        state["files"] = {}
-    state["files"][key] = compute_file_signature(file_path)
-    save_pipeline_state(state)
+    sig = compute_file_signature(file_path)
+    with _STATE_LOCK:
+        state = load_pipeline_state()
+        if "files" not in state:
+            state["files"] = {}
+        state["files"][key] = sig
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = STATE_PATH.with_name(f".~{uuid.uuid4().hex[:8]}_{STATE_PATH.name}")
+        try:
+            tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(tmp_path, STATE_PATH)
+        except Exception as exc:
+            logger.warning("No se pudo guardar pipeline_state.json: %s", exc)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
 
 
 def clear_pipeline_state() -> None:

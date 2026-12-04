@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 
+import pandas as pd
+
 from itacamba_reportes.core.db.bulk import bulk_insert_df
 from itacamba_reportes.core.io.reader import FastExcelReader, ExcelSourceSpec, coerce_numeric_series
 from itacamba_reportes.core.settings import EnvConfig
@@ -95,33 +97,36 @@ def ingest_gd20() -> int:
         if col in df.columns:
             df[col] = coerce_numeric_series(df[col], col, context="gd20", as_int=True, fill_zero=True)
 
-    # numero_transporte opcional: preservar celdas vacias como NULL
+    # numero_transporte opcional: preservar celdas vacias como NULL (Int64 nullable)
     if "numero_transporte" in df.columns:
-        df["numero_transporte"] = coerce_numeric_series(df["numero_transporte"], "numero_transporte", context="gd20", as_int=False, fill_zero=False)
+        df["numero_transporte"] = coerce_numeric_series(df["numero_transporte"], "numero_transporte", context="gd20", as_int=True, fill_zero=False)
+
+    if "dias_1" in df.columns:
+        df["dias_1"] = coerce_numeric_series(df["dias_1"], "dias_1", context="gd20", as_int=True, fill_zero=False)
+
+    # Normalizacion defensiva de fechas SAP si vinieron como texto (DD.MM.YYYY o YYYY-MM-DD)
+    for dt_col in ("fe_contabilizacion", "fecha_entrada", "fecha_valor"):
+        if dt_col in df.columns and not pd.api.types.is_datetime64_any_dtype(df[dt_col]):
+            df[dt_col] = pd.to_datetime(df[dt_col], errors="coerce", dayfirst=True)
 
     # Coercion de importes monetarios y cantidades a float para Numeric(18, 4)
     for col in ("cantidad", "moneda_sociedad", "moneda_transaccion", "moneda_fuerte"):
         if col in df.columns:
             df[col] = coerce_numeric_series(df[col], col, context="gd20", as_int=False, fill_zero=True)
 
-    # Limpieza de columnas enteras que Excel exporta como float (.0)
+    # Limpieza de columnas enteras almacenadas como texto en stg_gd20 que Excel exporta como float (.0)
     int_str_cols = (
         "ejercicio",
         "sociedad",
         "organizacion_ventas",
         "canal_distribucion",
         "periodo_contable",
-        "dias_1",
     )
     for col in int_str_cols:
         if col in df.columns:
-            df[col] = (
-                df[col]
-                .astype(str)
-                .str.replace(r"\.0$", "", regex=True)
-                .str.strip()
-                .replace({"nan": None, "None": None, "<NA>": None, "": None})
-            )
+            s = df[col].astype("string").str.replace(r"\.0$", "", regex=True).str.strip()
+            s = s.mask(s.isin(["", "nan", "None", "<NA>"]))
+            df[col] = s.astype(object).where(s.notna(), None)
 
     model_cols = [c.name for c in Gd20StgModel.__table__.columns if c.name not in ("id", "created_at", "updated_at")]
     valid_cols = [c for c in model_cols if c in df.columns]

@@ -30,7 +30,7 @@ def transform_gd20(
     if corte_fecha:
         end_str = corte_fecha if isinstance(corte_fecha, str) else corte_fecha.strftime("%Y-%m-%d")
         end_date = date.fromisoformat(end_str)
-        if incluir_hasta:
+        if incluir_hasta or is_fin_de_mes:
             end_date = end_date.fromordinal(end_date.toordinal() + 1)
         date_parts.append(f"g.fe_contabilizacion < '{end_date.isoformat()}'")
     elif not is_fin_de_mes:

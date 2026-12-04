@@ -27,7 +27,15 @@ def run_pipeline(
             is_fin_de_mes=is_fin_de_mes,
             incluir_hasta=incluir_hasta,
         )
-        export_file = export_despacho_mes() if do_export else None
+        export_file = (
+            export_despacho_mes(
+                corte_fecha=corte_fecha,
+                incluir_hasta=incluir_hasta,
+                is_fin_de_mes=is_fin_de_mes,
+            )
+            if do_export
+            else None
+        )
         duration = perf_counter() - t0
         record_execution("despacho_mes", "SUCCESS", affected_rows, duration, f"affected={affected_rows}, export={export_file}")
         logger.info("=== Pipeline DESPACHO MES completado exitosamente: %d filas en %.2fs ===", affected_rows, duration)

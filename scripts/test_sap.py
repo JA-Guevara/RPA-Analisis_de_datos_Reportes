@@ -550,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.kill or args.action == "kill":
         action_kill_processes()
-        if not args.launch and not args.task and not args.action:
+        if args.action == "kill" or (not args.launch and not args.task and not args.action):
             return 0
 
     if args.action == "validate-config":

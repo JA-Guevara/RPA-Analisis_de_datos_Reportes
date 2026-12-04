@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import copy
+import glob
 import json
 import logging
 import os
 import queue
+import re
+import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 logger = logging.getLogger("itacamba_reportes.ui.bridge")
 
@@ -20,6 +25,52 @@ MAPPINGS_DIR = PROJECT_ROOT / "storage" / "mappings"
 PROFILES_PATH = PROJECT_ROOT / "storage" / "execution_profiles.json"
 SAP_TASKS_PATH = PROJECT_ROOT / "storage" / "sap_tasks.json"
 CALENDAR_PATH = PROJECT_ROOT / "storage" / "execution_calendar.json"
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=path.parent,
+            delete=False,
+            prefix=f".{path.stem}.",
+            suffix=".tmp",
+        ) as tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+            tmp_path = tmp_file.name
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _com_context():
+    pythoncom_mod = None
+    initialized = False
+    try:
+        import pythoncom  # type: ignore[import-not-found]
+        pythoncom_mod = pythoncom
+        pythoncom_mod.CoInitialize()
+        initialized = True
+    except Exception:
+        initialized = False
+    try:
+        yield
+    finally:
+        if initialized and pythoncom_mod is not None:
+            try:
+                pythoncom_mod.CoUninitialize()
+            except Exception:
+                pass
 
 
 class UiLogHandler(logging.Handler):
@@ -33,15 +84,24 @@ class UiLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            msg = self.format(record)
+            self.format(record)
             level = "error" if record.levelno >= logging.ERROR else ("info" if record.levelno >= logging.INFO else "debug")
-            self.log_queue.put({
+            item = {
                 "id": f"{record.created}_{record.msecs}",
                 "hora": datetime.fromtimestamp(record.created).strftime("%H:%M:%S"),
                 "tipo": level,
                 "mensaje": record.getMessage(),
                 "logger": record.name,
-            })
+            }
+            while True:
+                try:
+                    self.log_queue.put_nowait(item)
+                    break
+                except queue.Full:
+                    try:
+                        self.log_queue.get_nowait()
+                    except queue.Empty:
+                        break
         except Exception:
             self.handleError(record)
 
@@ -52,9 +112,11 @@ class BotBridge:
     # archivos físicos en OneDrive, esquemas reales y trazas en vivo.
 
     def __init__(self) -> None:
-        self._log_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._log_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=2000)
         self._execution_lock = threading.Lock()
         self._sap_op_lock = threading.Lock()
+        self._sap_state_lock = threading.Lock()
+        self._sheet_cache: dict[str, tuple[int, int, list[str]]] = {}
         self._is_running = False
         self._sap_download_running = False
         self._sap_download_seq = 0
@@ -89,10 +151,20 @@ class BotBridge:
             "modo": "diaria",
         }
 
-        # Conectar interceptor de logs en vivo
+        # Conectar interceptor de logs en vivo (solo al logger raíz de la app para evitar duplicados)
         self._log_handler = UiLogHandler(self._log_queue)
         logging.getLogger("itacamba_reportes").addHandler(self._log_handler)
-        logging.getLogger().addHandler(self._log_handler)
+
+    def _enqueue_log(self, item: dict[str, Any]) -> None:
+        while True:
+            try:
+                self._log_queue.put_nowait(item)
+                break
+            except queue.Full:
+                try:
+                    self._log_queue.get_nowait()
+                except queue.Empty:
+                    break
 
     # -------------------------------------------------------------------------
     # 1. ESTADO INICIAL (100% REAL)
@@ -134,7 +206,19 @@ class BotBridge:
         # Obtiene la configuración real de .env, escanea los archivos existentes en disco
         # y extrae los esquemas de mapeo reales del bot.
         load_dotenv(ENV_FILE_PATH, override=True)
-        env_vars = self._read_env_file()
+        raw_env_vars = self._read_env_file()
+        env_vars: list[dict[str, Any]] = []
+        for item in raw_env_vars:
+            entry = dict(item)
+            if entry.get("esSecreto"):
+                raw_val = str(entry.get("valor") or "")
+                entry["hasValue"] = bool(raw_val)
+                entry["valor"] = ""
+                entry["secretMask"] = ("•" * min(len(raw_val), 10)) if raw_val else ""
+            else:
+                entry["hasValue"] = bool(entry.get("valor"))
+            env_vars.append(entry)
+
         paths = self._resolve_storage_paths()
 
         archivos_por_clave = {
@@ -175,7 +259,6 @@ class BotBridge:
             "archivos_fijos": archivos_fijos,
             "archivos_dinamicos": archivos_dinamicos,
             "archivos_reportes": archivos_reportes,
-            "mapeos_reales": self.get_real_mappings(),
             "scheduler_active": self._scheduler_active,
             "schedule_status": self.get_schedule_status(),
             "execution_profiles": self.get_execution_profiles(),
@@ -197,11 +280,14 @@ class BotBridge:
         with self._execution_lock:
             if self._is_running:
                 return {"status": "busy", "message": "Ya hay una ejecución en curso"}
-            if params.get("descargarSap") and (self._sap_download_running or self._sap_op_lock.locked()):
+            with self._sap_state_lock:
+                sap_busy = self._sap_download_running or self._sap_op_lock.locked()
+            if params.get("descargarSap") and sap_busy:
                 return {"status": "busy", "message": "Ya hay una descarga SAP en curso; espera a que finalice."}
 
             self._stop_requested = False
             self._is_running = True
+            modo_lbl = str(params.get("modo") or "diaria")
             self._execution_state = {
                 "is_running": True,
                 "current_step": 1,
@@ -210,14 +296,14 @@ class BotBridge:
                 "has_error": False,
                 "error_message": None,
                 "finished": False,
-                "modo": params.get("modo", "diaria"),
+                "modo": modo_lbl,
             }
 
-            self._log_queue.put({
+            self._enqueue_log({
                 "id": str(time.time()),
                 "hora": datetime.now().strftime("%H:%M:%S"),
                 "tipo": "info",
-                "mensaje": f"=== INICIANDO EJECUCIÓN REAL: Modo {params.get('modo', 'diaria').upper()} ===",
+                "mensaje": f"=== INICIANDO EJECUCIÓN REAL: Modo {modo_lbl.upper()} ===",
                 "logger": "itacamba_reportes",
             })
 
@@ -239,12 +325,12 @@ class BotBridge:
             EnvConfig.sync_from_env_file(ENV_FILE_PATH)
         else:
             EnvConfig.reload(None)
-        modo = params.get("modo", "diaria")
+        modo = str(params.get("modo") or "diaria")
         corte_fecha = params.get("fechaHasta")
         fecha_desde = params.get("fechaDesde")
         incluir_hoy = bool(params.get("incluirHoy", False))
         descargar_sap = bool(params.get("descargarSap", False))
-        is_fin_de_mes = (modo == "cierre")
+        is_fin_de_mes = bool(params.get("cerrarMes", modo == "cierre"))
 
         step1_label = "Verificación SQL y Descarga SAP" if descargar_sap else "Verificación SQL Server y Esquema"
         steps = [
@@ -253,6 +339,7 @@ class BotBridge:
                 fecha_desde=fecha_desde,
                 corte_fecha=corte_fecha,
                 profile_id=params.get("configuracionId"),
+                incluir_hoy=bool(incluir_hoy or is_fin_de_mes),
             )),
             (2, "Insumos Fijos (Referencias y Proyección)", self._step_referencias),
             (3, "Cartera de Clientes", lambda: self._step_cartera(force=False)),
@@ -270,27 +357,32 @@ class BotBridge:
             (6, "Exportación Reportes BI en Paralelo", lambda: self._step_exportaciones(
                 corte_fecha=corte_fecha,
                 is_fin_de_mes=is_fin_de_mes,
+                incluir_hasta=incluir_hoy,
             )),
         ]
 
         def _on_start(step_num: int, _step_name: str) -> None:
-            self._execution_state["current_step"] = step_num
-            self._execution_state["step_statuses"][step_num] = "running"
+            with self._execution_lock:
+                self._execution_state["current_step"] = step_num
+                self._execution_state["step_statuses"][step_num] = "running"
 
         def _on_success(step_num: int, _step_name: str, elapsed: float) -> None:
-            self._execution_state["step_statuses"][step_num] = "success"
-            self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
+            with self._execution_lock:
+                self._execution_state["step_statuses"][step_num] = "success"
+                self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
 
         def _on_cancelled(step_num: int, _step_name: str) -> None:
-            self._execution_state["has_error"] = True
-            self._execution_state["error_message"] = "Ejecución cancelada por el usuario"
-            self._execution_state["step_statuses"][step_num] = "pending"
+            with self._execution_lock:
+                self._execution_state["has_error"] = True
+                self._execution_state["error_message"] = "Ejecución cancelada por el usuario"
+                self._execution_state["step_statuses"][step_num] = "pending"
 
         def _on_error(step_num: int, step_name: str, elapsed: float, exc: Exception) -> None:
-            self._execution_state["step_statuses"][step_num] = "error"
-            self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
-            self._execution_state["has_error"] = True
-            self._execution_state["error_message"] = f"Error en Paso {step_num} ({step_name}): {exc}"
+            with self._execution_lock:
+                self._execution_state["step_statuses"][step_num] = "error"
+                self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
+                self._execution_state["has_error"] = True
+                self._execution_state["error_message"] = f"Error en Paso {step_num} ({step_name}): {exc}"
             try:
                 from itacamba_reportes.core.notifications import notify_error_alert_from_env
                 notify_error_alert_from_env(
@@ -299,6 +391,7 @@ class BotBridge:
                     profile_name=str(params.get("configuracionId") or params.get("modo") or ""),
                     extra={
                         "Modo": modo,
+                        "Cierre": "Sí" if is_fin_de_mes else "No",
                         "Fecha Desde": fecha_desde or "N/D",
                         "Corte": corte_fecha or "N/D",
                     },
@@ -307,17 +400,20 @@ class BotBridge:
                 logger.warning("No se pudo despachar alerta de error por Webhook: %s", mail_exc)
 
         try:
-            completed = run_elt_cycle(
-                steps,
-                should_stop=lambda: self._stop_requested,
-                on_step_start=_on_start,
-                on_step_success=_on_success,
-                on_step_error=_on_error,
-                on_cancelled=_on_cancelled,
-            )
-            if completed and not self._execution_state["has_error"]:
-                self._execution_state["finished"] = True
-                logger.info("=== PIPELINE COMPLETADO EXITOSAMENTE CON TODOS LOS REPORTES ===")
+            with (_com_context() if descargar_sap else nullcontext()):
+                completed = run_elt_cycle(
+                    steps,
+                    should_stop=lambda: self._stop_requested,
+                    on_step_start=_on_start,
+                    on_step_success=_on_success,
+                    on_step_error=_on_error,
+                    on_cancelled=_on_cancelled,
+                    is_closure=is_fin_de_mes,
+                )
+            with self._execution_lock:
+                if completed and not self._execution_state["has_error"]:
+                    self._execution_state["finished"] = True
+                    logger.info("=== PIPELINE COMPLETADO EXITOSAMENTE CON TODOS LOS REPORTES ===")
         finally:
             with self._execution_lock:
                 self._is_running = False
@@ -329,7 +425,10 @@ class BotBridge:
         fecha_desde: str | None = None,
         corte_fecha: str | None = None,
         profile_id: str | None = None,
+        incluir_hoy: bool = True,
     ) -> tuple[str, str, str, str, str]:
+        from itacamba_reportes.core.orchestrator import resolve_sap_period_bounds
+
         p_id = str(profile_id).split(":")[0] if profile_id else None
         if (not fecha_desde or not corte_fecha) and PROFILES_PATH.exists():
             profiles = self.get_execution_profiles()
@@ -342,26 +441,11 @@ class BotBridge:
                 if not fecha_desde and target_prof.get("mesEjecucion"):
                     fecha_desde = f"{target_prof['mesEjecucion']}-01"
 
-        dt_hasta = datetime.now()
-        if corte_fecha:
-            try:
-                dt_hasta = datetime.fromisoformat(str(corte_fecha))
-            except ValueError:
-                pass
-
-        dt_desde = dt_hasta
-        if fecha_desde:
-            try:
-                dt_desde = datetime.fromisoformat(str(fecha_desde))
-            except ValueError:
-                pass
-
-        p_low = str(dt_desde.month)
-        p_high = str(dt_hasta.month) if dt_hasta >= dt_desde else p_low
-        y_low = str(dt_desde.year)
-        y_high = str(dt_hasta.year) if dt_hasta >= dt_desde else y_low
-        date_to_sap = dt_hasta.strftime("%d.%m.%Y")
-        return p_low, p_high, y_low, y_high, date_to_sap
+        return resolve_sap_period_bounds(
+            fecha_desde=fecha_desde,
+            corte_fecha=corte_fecha,
+            incluir_hoy=incluir_hoy,
+        )
 
     def _resolve_sap_period_from_config(
         self,
@@ -386,6 +470,7 @@ class BotBridge:
         fecha_desde: str | None = None,
         corte_fecha: str | None = None,
         profile_id: str | None = None,
+        incluir_hoy: bool = True,
     ) -> None:
         self._step_db_verify()
         if descargar_sap:
@@ -395,6 +480,7 @@ class BotBridge:
                 fecha_desde=fecha_desde,
                 corte_fecha=corte_fecha,
                 profile_id=profile_id,
+                incluir_hoy=incluir_hoy,
             )
             self._resolve_storage_paths()
             download_all_sap_inputs(
@@ -459,12 +545,15 @@ class BotBridge:
         self,
         corte_fecha: str | None = None,
         is_fin_de_mes: bool = False,
+        incluir_hasta: bool = False,
     ) -> None:
         from itacamba_reportes.cli import export_all_reports_parallel
+        kwargs: dict[str, Any] = {"is_fin_de_mes": is_fin_de_mes}
         if corte_fecha:
-            export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes)
-        else:
-            export_all_reports_parallel(is_fin_de_mes=is_fin_de_mes)
+            kwargs["corte_fecha"] = corte_fecha
+        if incluir_hasta:
+            kwargs["incluir_hasta"] = incluir_hasta
+        export_all_reports_parallel(**kwargs)
 
     def stop_pipeline(self) -> dict[str, Any]:
         # Solicita la detención de la corrida actual.
@@ -535,8 +624,9 @@ class BotBridge:
                 fecha_desde = assignment.get("fechaDesde") or calendar.get("fechaDesdeManual")
                 fecha_hasta = assignment.get("fechaHasta") or calendar.get("fechaHastaManual") or date_key
             else:
-                year, month, _day = (int(part) for part in date_key.split("-"))
-                if tipo == "mes_anterior":
+                year, month, day = (int(part) for part in date_key.split("-"))
+                include_day_flag = bool(assignment.get("incluirDia", tipo in {"mes_anterior", "cierre"}))
+                if tipo == "mes_anterior" or (tipo == "mes_actual" and not include_day_flag and day == 1):
                     previous_month = datetime(year, month - 1, 1) if month > 1 else datetime(year - 1, 12, 1)
                     fecha_desde = previous_month.strftime("%Y-%m-01")
                 else:
@@ -557,10 +647,12 @@ class BotBridge:
                 "run_at": run_at,
                 "tipo": tipo,
                 "params": {
-                    "modo": "rango" if tipo == "rango" else ("diaria" if tipo == "mes_actual" else "cierre"),
+                    "modo": "rango" if tipo == "rango" else "diaria",
                     "fechaDesde": fecha_desde,
                     "fechaHasta": fecha_hasta,
-                    "incluirHoy": bool(assignment.get("incluirDia", tipo != "mes_actual")),
+                    "incluirHoy": include_day_flag,
+                    "cerrarMes": bool(assignment.get("cerrarMes", False)),
+                    "descargarSap": bool(assignment.get("descargarSap", calendar.get("descargarSap", False))),
                     "configuracionId": f"calendario:{date_key}",
                 },
             })
@@ -643,6 +735,7 @@ class BotBridge:
 
         modo = str(cfg.get("modo") or "diaria")
         incluir_hoy = bool(cfg.get("incluirHoy", modo in {"cierre", "rango"}))
+        cerrar_mes = bool(cfg.get("cerrarMes", False))
         descargar_sap = bool(cfg.get("descargarSap", False))
         profile_ref = str(cfg.get("configuracionId") or cfg.get("id") or "prueba_intervalo")
         profile_name = str(cfg.get("nombre") or f"Prueba cada {interval_mins} min ({max_runs}x)")
@@ -662,6 +755,7 @@ class BotBridge:
                     "fechaDesde": dt_desde.isoformat(),
                     "fechaHasta": dt_hasta.isoformat(),
                     "incluirHoy": incluir_hoy,
+                    "cerrarMes": cerrar_mes,
                     "descargarSap": descargar_sap,
                     "configuracionId": f"{profile_ref}:burst_{idx + 1}",
                 },
@@ -828,10 +922,11 @@ class BotBridge:
                     "run_at": run_at,
                     "tipo": day_frequency,
                     "params": {
-                        "modo": "rango" if tipo == "rango" else ("diaria" if tipo == "mes_actual" else "cierre"),
+                        "modo": "rango" if tipo == "rango" else "diaria",
                         "fechaDesde": start_date.isoformat(),
                         "fechaHasta": end_date.isoformat(),
                         "incluirHoy": include_day,
+                        "cerrarMes": bool(assignment.get("cerrarMes", profile.get("cerrarMes", False))),
                         "descargarSap": bool(profile.get("descargarSap", False)),
                         "configuracionId": f"{profile_id}:{date_key}",
                     },
@@ -917,11 +1012,13 @@ class BotBridge:
     def _run_schedule_worker(self) -> None:
         jobs = list(self._schedule_jobs)
         schedule_name = str(self._schedule_status.get("profile_name") or "Programador")
+        base_skipped = int(self._schedule_status.get("skipped") or 0)
         pending: list[dict[str, Any]] = []
         next_index = 0
         current_job: dict[str, Any] | None = None
         stopped = False
         failed_runs = 0
+        skipped_stale = 0
         last_run_at: str | None = None
         last_run_status: str | None = None
         last_error: str | None = None
@@ -930,12 +1027,27 @@ class BotBridge:
             while not self._schedule_stop.is_set():
                 now = datetime.now()
                 while next_index < len(jobs) and jobs[next_index]["run_at"] <= now:
-                    pending.append(jobs[next_index])
+                    due_job = jobs[next_index]
                     next_index += 1
+                    lag_seconds = (now - due_job["run_at"]).total_seconds()
+                    if lag_seconds > 3600 and (
+                        pending or (next_index < len(jobs) and jobs[next_index]["run_at"] <= now)
+                    ):
+                        logger.warning(
+                            "Omitiendo ejecución atrasada >60 min (%s %s) para coalescer tras suspensión.",
+                            due_job["fecha"],
+                            due_job["hora"],
+                        )
+                        skipped_stale += 1
+                        continue
+                    pending.append(due_job)
 
-                if current_job is not None and not self._is_running:
+                with self._execution_lock:
+                    exec_running = bool(self._is_running)
                     had_err = bool(self._execution_state.get("has_error"))
                     err_msg = self._execution_state.get("error_message")
+
+                if current_job is not None and not exec_running:
                     last_run_at = f'{current_job["fecha"]} {current_job["hora"]}'
                     last_run_status = "error" if had_err else "ok"
                     last_error = str(err_msg) if had_err and err_msg else None
@@ -950,11 +1062,12 @@ class BotBridge:
                     )
                     current_job = None
 
-                if current_job is None and pending and not self._is_running:
+                if current_job is None and pending and not exec_running:
                     candidate = pending.pop(0)
                     result = self.start_pipeline(candidate["params"])
                     if result.get("status") == "started":
                         current_job = candidate
+                        exec_running = True
                         logger.info(
                             "Iniciando ejecución programada: %s a las %s (%s).",
                             candidate["fecha"],
@@ -965,6 +1078,10 @@ class BotBridge:
                         pending.insert(0, candidate)
                     else:
                         msg_err = result.get("message", "error desconocido")
+                        failed_runs += 1
+                        last_run_at = f'{candidate["fecha"]} {candidate["hora"]}'
+                        last_run_status = "error"
+                        last_error = str(msg_err)
                         logger.error(
                             "No se pudo iniciar la ejecución programada del %s: %s",
                             candidate["fecha"],
@@ -998,18 +1115,21 @@ class BotBridge:
                         "last_run_status": last_run_status,
                         "last_error": last_error,
                         "pending": remaining,
-                        "completed": len(jobs) - remaining,
+                        "completed": max(0, len(jobs) - remaining - skipped_stale),
                         "failed": failed_runs,
+                        "skipped": base_skipped + skipped_stale,
                         "total": len(jobs),
                         "message": "Cronograma en marcha",
                     })
 
-                if current_job is None and not pending and next_index >= len(jobs) and not self._is_running:
+                if current_job is None and not pending and next_index >= len(jobs) and not exec_running:
                     break
                 self._schedule_stop.wait(0.5)
         finally:
             stopped = self._schedule_stop.is_set()
-            remaining = len(pending) + (len(jobs) - next_index) + (1 if current_job is not None and self._is_running else 0)
+            with self._execution_lock:
+                exec_running = bool(self._is_running)
+            remaining = len(pending) + (len(jobs) - next_index) + (1 if current_job is not None and exec_running else 0)
             with self._schedule_lock:
                 self._scheduler_active = False
                 self._schedule_status.update({
@@ -1017,19 +1137,20 @@ class BotBridge:
                     "next_run": None,
                     "current_run": (
                         f'{current_job["fecha"]} {current_job["hora"]}'
-                        if current_job is not None and self._is_running
+                        if current_job is not None and exec_running
                         else None
                     ),
                     "last_run_at": last_run_at,
                     "last_run_status": last_run_status,
                     "last_error": last_error,
                     "pending": remaining,
-                    "completed": len(jobs) - remaining,
+                    "completed": max(0, len(jobs) - remaining - skipped_stale),
                     "failed": failed_runs,
+                    "skipped": base_skipped + skipped_stale,
                     "total": len(jobs),
                     "message": (
                         "Cronograma detenido; deteniendo ciclo en curso."
-                        if stopped and self._is_running
+                        if stopped and exec_running
                         else ("Cronograma detenido" if stopped else "Cronograma completado")
                     ),
                 })
@@ -1065,171 +1186,185 @@ class BotBridge:
                 "message": "CARTERA.xlsx no cuenta con script SAP GUI automatizado; llega por correo automático a dinamicos/.",
             }
 
-        if self._sap_download_running or self._sap_op_lock.locked():
-            return {
-                "status": "busy",
-                "message": "Ya hay una descarga o proceso SAP en ejecución. Espera a que finalice.",
-            }
+        with self._sap_state_lock:
+            if self._sap_download_running or self._sap_op_lock.locked():
+                return {
+                    "status": "busy",
+                    "message": "Ya hay una descarga o proceso SAP en ejecución. Espera a que finalice.",
+                }
+            self._sap_download_running = True
 
-        test = self.test_sap_logon()
-        if not test.get("ok"):
-            return {
-                "status": "error",
-                "message": f"SAP GUI no está disponible: {test.get('message')}",
-            }
+        worker_started = False
+        try:
+            test = self.test_sap_logon()
+            if not test.get("ok"):
+                return {
+                    "status": "error",
+                    "message": f"SAP GUI no está disponible: {test.get('message')}",
+                }
 
-        key = task_id.lower().strip()
-        p_low_cfg, p_high_cfg, y_low_cfg, y_high_cfg, date_to_cfg = self._resolve_sap_config_dates(
-            fecha_desde=params.get("fechaDesdeConfig") or params.get("fechaDesde") or None,
-            corte_fecha=params.get("fechaHastaConfig") or params.get("fechaHasta") or None,
-            profile_id=params.get("profileId") or None,
-        )
-        manual_period = (params.get("periodo") or "").strip() or None
-        manual_year = (params.get("ejercicio") or "").strip() or None
-        manual_desde = (params.get("desde") or "").strip() or None
-        manual_hasta = (params.get("hasta") or "").strip() or None
-        close_at_end = bool(params.get("cerrarAlFinal", True))
+            key = task_id.lower().strip()
+            p_low_cfg, p_high_cfg, y_low_cfg, y_high_cfg, date_to_cfg = self._resolve_sap_config_dates(
+                fecha_desde=params.get("fechaDesdeConfig") or params.get("fechaDesde") or None,
+                corte_fecha=params.get("fechaHastaConfig") or params.get("fechaHasta") or None,
+                profile_id=params.get("profileId") or None,
+                incluir_hoy=bool(params.get("incluirHoy", True)),
+            )
+            manual_period = (params.get("periodo") or "").strip() or None
+            manual_year = (params.get("ejercicio") or "").strip() or None
+            manual_desde = (params.get("desde") or "").strip() or None
+            manual_hasta = (params.get("hasta") or "").strip() or None
+            close_at_end = bool(params.get("cerrarAlFinal", True))
 
-        p_eff_low = manual_period or p_low_cfg
-        p_eff_high = p_eff_low if manual_period else p_high_cfg
-        y_eff_low = manual_year or y_low_cfg
-        q_to_preview = manual_hasta or date_to_cfg
+            p_eff_low = manual_period or p_low_cfg
+            p_eff_high = p_eff_low if manual_period else p_high_cfg
+            y_eff_low = manual_year or y_low_cfg
+            q_to_preview = manual_hasta or date_to_cfg
 
-        self._sap_download_running = True
+            def _worker():
+                from itacamba_reportes.sap.config import CONFIG_CARTERA, CONFIG_GD20, CONFIG_QUERY, SapDownloadConfig
+                from itacamba_reportes.sap.session import SapSessionManager
+                from itacamba_reportes.sap.actions import execute_download_all_sap, execute_download_report, finalize_sap_session
+                from itacamba_reportes.core.settings import EnvConfig
 
-        def _worker():
-            from itacamba_reportes.sap.config import CONFIG_CARTERA, CONFIG_GD20, CONFIG_QUERY, SapDownloadConfig
-            from itacamba_reportes.sap.session import SapSessionManager
-            from itacamba_reportes.sap.actions import execute_download_all_sap, execute_download_report, finalize_sap_session
+                mgr = SapSessionManager()
+                connected = False
 
-            mgr = SapSessionManager()
-            connected = False
-            from itacamba_reportes.core.settings import EnvConfig
+                try:
+                    with _com_context():
+                        with self._sap_op_lock:
+                            self._resolve_storage_paths()
 
-            try:
-                with self._sap_op_lock:
-                    self._resolve_storage_paths()
+                            if key in ("all", "batch", "lote", "todos"):
+                                gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
+                                query_dir, _ = EnvConfig.resolve_sap_query_target()
+                                gd20_dir.mkdir(parents=True, exist_ok=True)
+                                query_dir.mkdir(parents=True, exist_ok=True)
+                                mgr.ensure_connected_and_ready(auto_launch=True)
+                                connected = True
+                                out_files = execute_download_all_sap(
+                                    session_manager=mgr,
+                                    target_dir=None,
+                                    period_gd20=p_eff_low,
+                                    period_high_gd20=None if manual_period else p_high_cfg,
+                                    year_gd20=y_eff_low,
+                                    year_high_gd20=None if manual_year else y_high_cfg,
+                                    date_from_query=manual_desde,
+                                    date_to_query=q_to_preview,
+                                    close_at_end=close_at_end,
+                                )
+                                connected = False
+                                logger.info("Descarga en lote SAP finalizada exitosamente: %s", out_files)
+                                names = ", ".join(p.name for p in out_files.values())
+                                with self._sap_state_lock:
+                                    self._sap_download_seq += 1
+                                    self._sap_download_result = {
+                                        "id": self._sap_download_seq,
+                                        "task_id": task_id,
+                                        "status": "ok",
+                                        "message": f"Descarga conjunta SAP completada: {names}",
+                                    }
+                                return
 
-                    if key in ("all", "batch", "lote", "todos"):
-                        gd20_dir, _ = EnvConfig.resolve_sap_gd20_target()
-                        query_dir, _ = EnvConfig.resolve_sap_query_target()
-                        gd20_dir.mkdir(parents=True, exist_ok=True)
-                        query_dir.mkdir(parents=True, exist_ok=True)
-                        mgr.ensure_connected_and_ready(auto_launch=True)
-                        connected = True
-                        out_files = execute_download_all_sap(
-                            session_manager=mgr,
-                            target_dir=None,
-                            period_gd20=p_eff_low,
-                            period_high_gd20=None if manual_period else p_high_cfg,
-                            year_gd20=y_eff_low,
-                            year_high_gd20=None if manual_year else y_high_cfg,
-                            date_from_query=manual_desde,
-                            date_to_query=q_to_preview,
-                            close_at_end=close_at_end,
-                        )
-                        connected = False
-                        logger.info("Descarga en lote SAP finalizada exitosamente: %s", out_files)
-                        names = ", ".join(p.name for p in out_files.values())
+                            if key == "gd20":
+                                target_dir, resolved_name = EnvConfig.resolve_sap_gd20_target()
+                                target_dir.mkdir(parents=True, exist_ok=True)
+                                cfg = CONFIG_GD20.to_download_config(
+                                    target_dir=target_dir,
+                                    period_override=p_eff_low,
+                                    period_high_override=None if manual_period else p_high_cfg,
+                                    year_override=y_eff_low,
+                                    year_high_override=None if manual_year else y_high_cfg,
+                                )
+                                cfg.export_filename = resolved_name
+                            elif key in ("zbcs", "query"):
+                                target_dir, resolved_name = EnvConfig.resolve_sap_query_target()
+                                target_dir.mkdir(parents=True, exist_ok=True)
+                                cfg = CONFIG_QUERY.to_download_config(
+                                    target_dir=target_dir,
+                                    date_from_override=manual_desde,
+                                    date_to_override=q_to_preview,
+                                )
+                                cfg.export_filename = resolved_name
+                            elif key == "cartera":
+                                target_dir = EnvConfig.require_cartera_path()
+                                cfg = CONFIG_CARTERA.to_download_config(target_dir=target_dir)
+                            else:
+                                target_dir = EnvConfig.resolve_sap_gd20_target()[0]
+                                target_dir.mkdir(parents=True, exist_ok=True)
+                                cfg = SapDownloadConfig(transaction=params.get("tcode", task_id), target_dir=target_dir)
+
+                            mgr.ensure_connected_and_ready(auto_launch=True)
+                            connected = True
+
+                            if p := params.get("periodo"):
+                                p_str = str(p).strip()
+                                if p_str.isdigit() and int(p_str) > 0:
+                                    cfg.period_low = p_str
+                                    cfg.period_high = p_str
+                            if ej := params.get("ejercicio"):
+                                ej_str = str(ej).strip()
+                                if ej_str.isdigit() and int(ej_str) > 0:
+                                    cfg.year_low = ej_str
+                                    cfg.year_high = None
+                            if v := params.get("variante"):
+                                if str(v).strip():
+                                    cfg.variant = str(v).strip()
+                            if l := params.get("ledger"):
+                                if str(l).strip() and str(l).strip().upper() != "N/A":
+                                    cfg.ledger = str(l).strip()
+                            if soc := params.get("sociedad"):
+                                if str(soc).strip():
+                                    cfg.sociedad = str(soc).strip()
+                            if lr := params.get("layout_row"):
+                                try:
+                                    cfg.layout_row = int(lr)
+                                except Exception:
+                                    pass
+                            if ln := (params.get("layout_name") or params.get("layout")):
+                                ln_clean = str(ln).strip()
+                                if ln_clean and not (key in ("zbcs", "query") and ln_clean == (cfg.variant or "")):
+                                    cfg.layout_name = ln_clean
+                            if dest := params.get("destino"):
+                                if str(dest).strip():
+                                    cfg.export_filename = str(dest).strip()
+
+                            out_file = execute_download_report(mgr, cfg)
+                            logger.info("Descarga web de '%s' finalizada exitosamente: %s", task_id, out_file)
+                            with self._sap_state_lock:
+                                self._sap_download_seq += 1
+                                self._sap_download_result = {
+                                    "id": self._sap_download_seq,
+                                    "task_id": task_id,
+                                    "status": "ok",
+                                    "message": f"Descarga SAP de '{task_id.upper()}' completada: {out_file.name}",
+                                }
+                except Exception as exc:
+                    logger.error("Error en descarga SAP desde interfaz web para '%s': %s", task_id, exc)
+                    with self._sap_state_lock:
                         self._sap_download_seq += 1
                         self._sap_download_result = {
                             "id": self._sap_download_seq,
                             "task_id": task_id,
-                            "status": "ok",
-                            "message": f"Descarga conjunta SAP completada: {names}",
+                            "status": "error",
+                            "message": f"Error en descarga SAP '{task_id.upper()}': {exc}",
                         }
-                        return
-
-                    if key == "gd20":
-                        target_dir, resolved_name = EnvConfig.resolve_sap_gd20_target()
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        cfg = CONFIG_GD20.to_download_config(
-                            target_dir=target_dir,
-                            period_override=p_eff_low,
-                            period_high_override=None if manual_period else p_high_cfg,
-                            year_override=y_eff_low,
-                            year_high_override=None if manual_year else y_high_cfg,
-                        )
-                        cfg.export_filename = resolved_name
-                    elif key in ("zbcs", "query"):
-                        target_dir, resolved_name = EnvConfig.resolve_sap_query_target()
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        cfg = CONFIG_QUERY.to_download_config(
-                            target_dir=target_dir,
-                            date_from_override=manual_desde,
-                            date_to_override=q_to_preview,
-                        )
-                        cfg.export_filename = resolved_name
-                    elif key == "cartera":
-                        target_dir = EnvConfig.require_cartera_path()
-                        cfg = CONFIG_CARTERA.to_download_config(target_dir=target_dir)
-                    else:
-                        target_dir = EnvConfig.resolve_sap_gd20_target()[0]
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        cfg = SapDownloadConfig(transaction=params.get("tcode", task_id), target_dir=target_dir)
-
-                    mgr.ensure_connected_and_ready(auto_launch=True)
-                    connected = True
-
-                    if p := params.get("periodo"):
-                        p_str = str(p).strip()
-                        if p_str.isdigit() and int(p_str) > 0:
-                            cfg.period_low = p_str
-                            cfg.period_high = p_str
-                    if ej := params.get("ejercicio"):
-                        ej_str = str(ej).strip()
-                        if ej_str.isdigit() and int(ej_str) > 0:
-                            cfg.year_low = ej_str
-                            cfg.year_high = None
-                    if v := params.get("variante"):
-                        if str(v).strip():
-                            cfg.variant = str(v).strip()
-                    if l := params.get("ledger"):
-                        if str(l).strip() and str(l).strip().upper() != "N/A":
-                            cfg.ledger = str(l).strip()
-                    if soc := params.get("sociedad"):
-                        if str(soc).strip():
-                            cfg.sociedad = str(soc).strip()
-                    if lr := params.get("layout_row"):
+                finally:
+                    if connected:
                         try:
-                            cfg.layout_row = int(lr)
-                        except Exception:
-                            pass
-                    if ln := (params.get("layout_name") or params.get("layout")):
-                        ln_clean = str(ln).strip()
-                        if ln_clean and not (key in ("zbcs", "query") and ln_clean == (cfg.variant or "")):
-                            cfg.layout_name = ln_clean
-                    if dest := params.get("destino"):
-                        if str(dest).strip():
-                            cfg.export_filename = str(dest).strip()
+                            with _com_context():
+                                finalize_sap_session(mgr, close_at_end=close_at_end)
+                        except Exception as exc_close:
+                            logger.warning("Aviso al cerrar sesión SAP tras descarga web: %s", exc_close)
+                    with self._sap_state_lock:
+                        self._sap_download_running = False
 
-                    out_file = execute_download_report(mgr, cfg)
-                    logger.info("Descarga web de '%s' finalizada exitosamente: %s", task_id, out_file)
-                    self._sap_download_seq += 1
-                    self._sap_download_result = {
-                        "id": self._sap_download_seq,
-                        "task_id": task_id,
-                        "status": "ok",
-                        "message": f"Descarga SAP de '{task_id.upper()}' completada: {out_file.name}",
-                    }
-            except Exception as exc:
-                logger.error("Error en descarga SAP desde interfaz web para '%s': %s", task_id, exc)
-                self._sap_download_seq += 1
-                self._sap_download_result = {
-                    "id": self._sap_download_seq,
-                    "task_id": task_id,
-                    "status": "error",
-                    "message": f"Error en descarga SAP '{task_id.upper()}': {exc}",
-                }
-            finally:
-                if connected:
-                    try:
-                        finalize_sap_session(mgr, close_at_end=close_at_end)
-                    except Exception as exc_close:
-                        logger.warning("Aviso al cerrar sesión SAP tras descarga web: %s", exc_close)
-                self._sap_download_running = False
-
-        threading.Thread(target=_worker, daemon=True, name=f"SapDownload-{task_id}").start()
+            threading.Thread(target=_worker, daemon=True, name=f"SapDownload-{task_id}").start()
+            worker_started = True
+        finally:
+            if not worker_started:
+                with self._sap_state_lock:
+                    self._sap_download_running = False
 
         p_label = p_eff_low if p_eff_low == p_eff_high else f"{p_eff_low}..{p_eff_high}"
         if key == "gd20":
@@ -1255,98 +1390,67 @@ class BotBridge:
             except queue.Empty:
                 break
 
+        with self._execution_lock:
+            is_running = bool(self._is_running)
+            exec_state = copy.deepcopy(self._execution_state)
+        with self._sap_state_lock:
+            sap_running = bool(self._sap_download_running)
+            sap_result = copy.deepcopy(self._sap_download_result)
+
         return {
-            "is_running": self._is_running,
-            "state": self._execution_state,
+            "is_running": is_running,
+            "state": exec_state,
             "logs": logs,
-            "sap_download_running": self._sap_download_running,
-            "sap_download_result": self._sap_download_result,
+            "sap_download_running": sap_running,
+            "sap_download_result": sap_result,
         }
 
     # -------------------------------------------------------------------------
-    # 3. ESQUEMAS DE MAPEO REALES DEL BOT (EXTRAÍDOS DE LOS MODELOS)
+    # 3. ESTADO DE PERÍODOS Y PRUEBAS DE CONECTIVIDAD REALES
     # -------------------------------------------------------------------------
-    def get_real_mappings(self) -> dict[str, list[dict[str, Any]]]:
-        # Devuelve el diccionario de correspondencia exacto que usa el bot en producción.
-        return {
-            "query": [
-                {"campo": "fecha_salida", "tipo": "DATETIME", "origen": "FECHA SALIDA", "requerido": False},
-                {"campo": "fecha_creacion_entrega", "tipo": "DATETIME", "origen": "FECHA CREAC. ENTREGA", "requerido": False},
-                {"campo": "nro_pedido", "tipo": "BIGINT", "origen": "Nº PEDIDO", "requerido": True},
-                {"campo": "incoterm", "tipo": "VARCHAR(20)", "origen": "INCOTERM", "requerido": False},
-                {"campo": "centro_origen", "tipo": "VARCHAR(20)", "origen": "CENTRO OR.", "requerido": False},
-                {"campo": "centro_destino", "tipo": "VARCHAR(20)", "origen": "CENTRO DEST.", "requerido": False},
-                {"campo": "cod_material", "tipo": "BIGINT", "origen": "COD. MATERIAL", "requerido": False},
-                {"campo": "material", "tipo": "VARCHAR(200)", "origen": "MATERIAL", "requerido": True},
-                {"campo": "cod_ruta", "tipo": "VARCHAR(50)", "origen": "COD. RUTA", "requerido": False},
-                {"campo": "nom_ruta", "tipo": "VARCHAR(200)", "origen": "NOM. RUTA", "requerido": False},
-                {"campo": "cod_destinatario", "tipo": "BIGINT", "origen": "COD. DEST. MERCANCÍA", "requerido": True},
-                {"campo": "nom_destinatario", "tipo": "VARCHAR(200)", "origen": "DESTINATARIO MERCANC", "requerido": False},
-                {"campo": "cod_pagador", "tipo": "BIGINT", "origen": "COD. PAGADOR", "requerido": False},
-                {"campo": "pagador", "tipo": "VARCHAR(200)", "origen": "PAGADOR", "requerido": False},
-                {"campo": "cantidad_ton", "tipo": "NUMERIC(18,4)", "origen": "CANTIDAD TON.", "requerido": True},
-                {"campo": "precio_pedido", "tipo": "NUMERIC(18,4)", "origen": "PRECIO PEDIDO", "requerido": False},
-                {"campo": "unidad_entrega", "tipo": "VARCHAR(20)", "origen": "UNID. ENT.", "requerido": False},
-                {"campo": "nom_centro_origen", "tipo": "VARCHAR(200)", "origen": "NOM. CENTRO OR.", "requerido": False},
-                {"campo": "nom_centro_destino", "tipo": "VARCHAR(200)", "origen": "NOM. CENTRO DEST.", "requerido": False},
-                {"campo": "fecha_facturacion", "tipo": "DATETIME", "origen": "FECHA FACTURACIÓN", "requerido": False},
-                {"campo": "nro_factura", "tipo": "BIGINT", "origen": "NRO FACTURA", "requerido": False},
-                {"campo": "tipo_pos_pedido", "tipo": "VARCHAR(50)", "origen": "TIPO POS. PED.", "requerido": False},
-                {"campo": "documento_referencia", "tipo": "VARCHAR(50)", "origen": "Documento Referencia", "requerido": False},
-                {"campo": "codigo_ferretero", "tipo": "VARCHAR(50)", "origen": "Código Ferretero", "requerido": False},
-            ],
-            "gd20": [
-                {"campo": "ejercicio", "tipo": "INT", "origen": "Ejercicio", "requerido": True},
-                {"campo": "sociedad", "tipo": "VARCHAR(10)", "origen": "Sociedad", "requerido": False},
-                {"campo": "organizacion_ventas", "tipo": "VARCHAR(10)", "origen": "Organización ventas", "requerido": False},
-                {"campo": "centro", "tipo": "VARCHAR(10)", "origen": "Centro", "requerido": True},
-                {"campo": "division", "tipo": "VARCHAR(10)", "origen": "División", "requerido": False},
-                {"campo": "oficina_ventas", "tipo": "VARCHAR(10)", "origen": "Oficina de ventas", "requerido": False},
-                {"campo": "canal_distribucion", "tipo": "VARCHAR(10)", "origen": "Canal distribución", "requerido": False},
-                {"campo": "sector", "tipo": "VARCHAR(10)", "origen": "Sector", "requerido": False},
-                {"campo": "numero_cuenta", "tipo": "VARCHAR(20)", "origen": "Número de cuenta", "requerido": True},
-                {"campo": "centro_beneficio", "tipo": "VARCHAR(20)", "origen": "Centro de beneficio", "requerido": False},
-                {"campo": "material", "tipo": "VARCHAR(50)", "origen": "Material", "requerido": True},
-                {"campo": "periodo_contable", "tipo": "INT", "origen": "Período contable", "requerido": True},
-                {"campo": "cliente", "tipo": "VARCHAR(20)", "origen": "Cliente", "requerido": False},
-                {"campo": "numero_documento", "tipo": "VARCHAR(50)", "origen": "Nº documento", "requerido": False},
-                {"campo": "importe_moneda_local", "tipo": "NUMERIC(18,2)", "origen": "Importe en moneda de la transacción", "requerido": True},
-                {"campo": "cantidad", "tipo": "NUMERIC(18,3)", "origen": "Cantidad", "requerido": False},
-            ],
-            "cartera": [
-                {"campo": "cliente", "tipo": "BIGINT", "origen": "Cliente", "requerido": True},
-                {"campo": "nombre_cliente", "tipo": "VARCHAR(200)", "origen": "Unnamed: 1", "requerido": True},
-                {"campo": "poblacion", "tipo": "VARCHAR(100)", "origen": "Población", "requerido": False},
-                {"campo": "barrio", "tipo": "VARCHAR(100)", "origen": "Barrio", "requerido": False},
-                {"campo": "region", "tipo": "VARCHAR(20)", "origen": "Región", "requerido": False},
-                {"campo": "region_nombre", "tipo": "VARCHAR(100)", "origen": "Unnamed: 8", "requerido": True},
-                {"campo": "sector", "tipo": "VARCHAR(20)", "origen": "Sector", "requerido": False},
-                {"campo": "canal_distribucion", "tipo": "VARCHAR(20)", "origen": "Canal Distribución", "requerido": False},
-                {"campo": "vendedor", "tipo": "VARCHAR(150)", "origen": "Unnamed: 32", "requerido": True},
-                {"campo": "equipo", "tipo": "VARCHAR(100)", "origen": "Unnamed: 30", "requerido": True},
-                {"campo": "condicion_pago", "tipo": "VARCHAR(50)", "origen": "Condición pago", "requerido": False},
-            ],
-            "proyeccion": [
-                {"campo": "material", "tipo": "VARCHAR(50)", "origen": "Material", "requerido": True},
-                {"campo": "centro", "tipo": "VARCHAR(20)", "origen": "Centro", "requerido": True},
-                {"campo": "canal", "tipo": "VARCHAR(20)", "origen": "Canal", "requerido": True},
-                {"campo": "semanas_forecast", "tipo": "COLUMNAS_DINAMICAS", "origen": "Semanas 1..52", "requerido": True},
-            ],
-            "referencias": [
-                {"campo": "almacen_canal", "tipo": "TABLA: Almacen", "origen": "DESCRIPCION SAP, CANAL, SEGMENTO", "requerido": True},
-                {"campo": "centros_tipo", "tipo": "TABLA: Centros", "origen": "CENTRO, NOMBRE, TIPO", "requerido": True},
-                {"campo": "material_desc", "tipo": "TABLA: Material", "origen": "CODIGO, DESCRIPCION", "requerido": True},
-                {"campo": "rutas_almacen", "tipo": "TABLA: Rutas", "origen": "RUTA, DESCRIPCION, KM", "requerido": True},
-            ],
-            "historial": [
-                {"campo": "ventas_historico", "tipo": "HOJA: VENTAS", "origen": "Historico acumulado cierre mensual", "requerido": True},
-                {"campo": "despachos_historico", "tipo": "HOJA: DESPACHOS", "origen": "Historico despachos cierre", "requerido": True},
-            ],
-        }
+    def _read_period_control_from_conn(self, conn: Any, dialect_name: str) -> dict[str, Any]:
+        from sqlalchemy import text
 
-    # -------------------------------------------------------------------------
-    # 4. PRUEBAS DE CONECTIVIDAD REALES
-    # -------------------------------------------------------------------------
+        query_top = "SELECT TOP 6 " if dialect_name == "mssql" else "SELECT "
+        limit_tail = "" if dialect_name == "mssql" else " LIMIT 6"
+        sql = text(
+            f"{query_top}anio, mes, status, is_active_month, cerrado_at, historial_exportado_at, "
+            "rows_ventas_bi, rows_despacho_bi, total_ton_gd20, total_ton_despacho, updated_at "
+            f"FROM etl_period_control ORDER BY anio DESC, mes DESC{limit_tail}"
+        )
+        rows = conn.execute(sql).mappings().all()
+        periods: list[dict[str, Any]] = []
+        active_period: dict[str, Any] | None = None
+        for row in rows:
+            entry = {
+                "anio": int(row["anio"]),
+                "mes": int(row["mes"]),
+                "periodo": f"{int(row['anio']):04d}-{int(row['mes']):02d}",
+                "status": str(row["status"] or "OPEN"),
+                "is_active_month": bool(row["is_active_month"]),
+                "cerrado_at": row["cerrado_at"].isoformat() if row["cerrado_at"] else None,
+                "historial_exportado_at": row["historial_exportado_at"].isoformat() if row["historial_exportado_at"] else None,
+                "rows_ventas_bi": int(row["rows_ventas_bi"] or 0),
+                "rows_despacho_bi": int(row["rows_despacho_bi"] or 0),
+                "total_ton_gd20": float(row["total_ton_gd20"] or 0.0),
+                "total_ton_despacho": float(row["total_ton_despacho"] or 0.0),
+                "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+            }
+            periods.append(entry)
+            if entry["is_active_month"] and active_period is None:
+                active_period = entry
+        return {"ok": True, "active_period": active_period, "periods": periods}
+
+    def get_period_control_summary(self) -> dict[str, Any]:
+        try:
+            from itacamba_reportes.core.db.connection import get_engine
+
+            eng = get_engine()
+            with eng.connect() as conn:
+                return self._read_period_control_from_conn(conn, eng.dialect.name)
+        except Exception as exc:
+            return {"ok": False, "active_period": None, "periods": [], "error": str(exc)}
+
     def test_sap_logon(self) -> dict[str, Any]:
         # Prueba de SAP Logon verificando el ejecutable, credenciales configuradas y sesión COM.
         sap_path = (os.getenv("SAP_LOGON_PATH") or os.getenv("SAP_URL") or "").strip()
@@ -1368,17 +1472,29 @@ class BotBridge:
             }
 
         try:
-            import win32com.client
-            sap_gui_auto = win32com.client.GetObject("SAPGUI")
-            app = sap_gui_auto.GetScriptingEngine
-            conn = app.Children(0)
-            session = conn.Children(0)
-            info = getattr(session, "Info", None)
-            sys_live = getattr(info, "SystemName", "") or system_id
-            usr_live = getattr(info, "User", "") or sap_user or "sin login"
+            with _com_context():
+                import win32com.client
+                sap_gui_auto = win32com.client.GetObject("SAPGUI")
+                app = sap_gui_auto.GetScriptingEngine
+                conn = app.Children(0)
+                session = conn.Children(0)
+                info = getattr(session, "Info", None)
+                sys_live = str(getattr(info, "SystemName", "") or system_id)
+                usr_live = str(getattr(info, "User", "") or "").strip()
+                active_title = str(getattr(getattr(session, "ActiveWindow", None), "Text", "") or "").strip()
+            if usr_live:
+                return {
+                    "ok": True,
+                    "message": f"SAP GUI Scripting CONECTADO (Sistema {sys_live}, Mandante {mandante}, Usuario {usr_live}).",
+                }
+            if sap_user and sap_password:
+                return {
+                    "ok": True,
+                    "message": f"SAP GUI en pantalla de inicio ({active_title or sys_live}); se autenticará automáticamente con {sap_user}.",
+                }
             return {
-                "ok": True,
-                "message": f"SAP GUI Scripting CONECTADO (Sistema {sys_live}, Mandante {mandante}, Usuario {usr_live}).",
+                "ok": False,
+                "message": f"SAP GUI abierto sin sesión iniciada ({active_title or sys_live}) y sin credenciales SAP_USER/SAP_PASSWORD en .env.",
             }
         except Exception:
             missing_cfg = [
@@ -1463,7 +1579,7 @@ class BotBridge:
         route_entries = (
             ("PATH_IN_REFERENCIAS", "PATH_INSUMOS_FIJOS", "Entrada REFERENCIAS", ("REFERENCIAS.xlsx", "*REFERENCIAS*.xlsx"), "in", False, False, "REFERENCIAS.xlsx"),
             ("PATH_IN_PROYECCION", "PATH_INSUMOS_FIJOS", "Entrada PROYECCIÓN", ("PROYECCION-SEMANAL.xlsx", "*PROYECCION*SEMANAL*.xlsx"), "in", False, False, "PROYECCION-SEMANAL.xlsx"),
-            ("PATH_IN_CARTERA", "PATH_INSUMOS_DINAMICOS", "Entrada CARTERA", ("CARTERA*.xlsx",), "in", True, False, "CARTERA.xlsx"),
+            ("PATH_IN_CARTERA", "PATH_INSUMOS_DINAMICOS", "Entrada CARTERA", ("CARTERA*.xlsx", "CARTERA*.xls"), "in", True, False, "CARTERA.xlsx"),
             ("PATH_IN_GD20", "PATH_INSUMOS_DINAMICOS", "Descarga/Entrada GD20", ("GD20*.xlsx",), "sap", True, True, "GD20.xlsx"),
             ("PATH_IN_QUERY", "PATH_INSUMOS_DINAMICOS", "Descarga/Entrada QUERY", ("QUERY*.xlsx",), "sap", True, True, "QUERY.xlsx"),
             ("PATH_HISTORIAL_VENTAS", "PATH_INSUMOS_FIJOS", "Histórico HISTORIAL VENTAS", ("HISTORIAL VENTAS.xlsx", "*HISTORIAL*VENTAS*.xlsx"), "hist", True, True, "HISTORIAL VENTAS.xlsx"),
@@ -1703,18 +1819,51 @@ class BotBridge:
                 "detail": f"{prof_obj.get('nombre', 'Predeterminado')} · {fecha_desde or 'auto'} -> {fecha_hasta or 'auto'}",
             })
 
+        sap_tasks = {str(t.get("id") or "").lower(): t for t in self.get_sap_tasks() if isinstance(t, dict)}
+        gd20_task = sap_tasks.get("gd20", {})
+        query_task = sap_tasks.get("zbcs") or sap_tasks.get("query") or {}
+
+        def _task_val(task: dict[str, Any], field_id: str) -> str | None:
+            direct = str(task.get(field_id) or "").strip()
+            if direct:
+                return direct
+            for fld in task.get("campos") or []:
+                if isinstance(fld, dict) and str(fld.get("id") or "").lower() == field_id.lower():
+                    val = str(fld.get("valor") or "").strip()
+                    if val:
+                        return val
+            return None
+
         p_low, p_high, y_low, y_high, date_to_sap = self._resolve_sap_config_dates(
             fecha_desde=fecha_desde,
             corte_fecha=fecha_hasta,
             profile_id=prof_obj.get("id") or profile_id,
+            incluir_hoy=bool(prof_obj.get("incluirHoy", True)),
         )
+        ov_period = _task_val(gd20_task, "periodo")
+        ov_year = _task_val(gd20_task, "ejercicio")
         cfg_gd20 = CONFIG_GD20.to_download_config(
-            period_override=p_low,
-            period_high_override=p_high,
-            year_override=y_low,
-            year_high_override=y_high,
+            period_override=ov_period or p_low,
+            period_high_override=ov_period or p_high,
+            year_override=ov_year or y_low,
+            year_high_override=None if ov_year else y_high,
         )
-        cfg_query = CONFIG_QUERY.to_download_config(date_to_override=date_to_sap)
+        if gd_var := _task_val(gd20_task, "variante"):
+            cfg_gd20.variant = gd_var
+        if gd_lay := (_task_val(gd20_task, "layout") or _task_val(gd20_task, "layout_name")):
+            cfg_gd20.layout_name = gd_lay
+        if gd_led := _task_val(gd20_task, "ledger"):
+            if gd_led.upper() != "N/A":
+                cfg_gd20.ledger = gd_led
+
+        cfg_query = CONFIG_QUERY.to_download_config(
+            date_from_override=_task_val(query_task, "desde"),
+            date_to_override=_task_val(query_task, "hasta") or date_to_sap,
+        )
+        if q_var := _task_val(query_task, "variante"):
+            cfg_query.variant = q_var
+        if q_soc := _task_val(query_task, "sociedad"):
+            cfg_query.sociedad = q_soc
 
         # 6. Estado de alertas por Webhook Power Automate (no bloqueante)
         wh_url = (os.getenv("MAIL_WEBHOOK_URL") or "").strip()
@@ -1737,12 +1886,14 @@ class BotBridge:
 
         err_count = sum(1 for c in checks if c["status"] == "error")
         warn_count = sum(1 for c in checks if c["status"] == "warn")
+        period_control = sql_res.get("period_control") if isinstance(sql_res, dict) else None
         return {
             "ok": err_count == 0,
             "errors": err_count,
             "warnings": warn_count,
             "checks": checks,
             "routes_summary": routes_summary,
+            "period_control": period_control,
             "sap_resolved": {
                 "profile_name": prof_obj.get("nombre") or "Perfil activo",
                 "mes_ejecucion": prof_obj.get("mesEjecucion") or "",
@@ -1768,9 +1919,14 @@ class BotBridge:
                 row = conn.execute(text("SELECT DB_NAME(), @@SERVERNAME")).fetchone()
                 db = row[0] if row else "Desconocida"
                 srv = row[1] if row else "SQL Server"
+                try:
+                    period_control = self._read_period_control_from_conn(conn, eng.dialect.name)
+                except Exception as exc_pc:
+                    period_control = {"ok": False, "active_period": None, "periods": [], "error": str(exc_pc)}
             return {
                 "ok": True,
                 "message": f"CONEXIÓN OK: Base de datos '{db}' en servidor '{srv}'.",
+                "period_control": period_control,
             }
         except Exception as exc:
             return {
@@ -1792,7 +1948,10 @@ class BotBridge:
         key = (os.getenv("MAIL_WEBHOOK_KEY") or "").strip()
         to_list = parse_recipient_list(os.getenv("MAIL_SOPORTE") or os.getenv("MAIL_GENERAL"))
         cc_list = parse_recipient_list(os.getenv("MAIL_COPIA_SOPORTE") or os.getenv("MAIL_COPIA_GENERAL"))
-        timeout = int(os.getenv("MAIL_WEBHOOK_TIMEOUT") or 30)
+        try:
+            timeout = int(os.getenv("MAIL_WEBHOOK_TIMEOUT") or 30)
+        except (TypeError, ValueError):
+            timeout = 30
 
         missing = [
             name for name, val in (
@@ -1835,13 +1994,36 @@ class BotBridge:
     # -------------------------------------------------------------------------
     # 5. GESTIÓN DE VARIABLES .ENV (PERSISTENCIA REAL EN DISCO)
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _format_env_value(valor: str) -> str:
+        clean = str(valor).replace("\r", "").replace("\n", "").strip()
+        if not clean:
+            return ""
+        needs_quotes = (
+            "#" in clean
+            or ";" in clean
+            or any(c.isspace() for c in clean)
+            or clean.startswith(('"', "'"))
+            or clean.endswith(('"', "'"))
+        )
+        if not needs_quotes:
+            return clean
+        if "'" not in clean:
+            return f"'{clean}'"
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
     def save_env_variables(self, vars_json: str) -> dict[str, Any]:
         try:
             vars_list = json.loads(vars_json) if isinstance(vars_json, str) else vars_json
         except Exception as exc:
             return {"status": "error", "message": f"JSON inválido: {exc}"}
 
+        if not isinstance(vars_list, list):
+            return {"status": "error", "message": "La lista de variables .env debe ser un arreglo."}
+
         try:
+            existing_env = dotenv_values(ENV_FILE_PATH) if ENV_FILE_PATH.exists() else {}
             lines: list[str] = [
                 "# ====================================================================",
                 "# ARCHIVO .ENV - ITACAMBA BOT MOTOR DE REPORTES & BI",
@@ -1858,36 +2040,51 @@ class BotBridge:
                 ("custom", "VARIABLES PERSONALIZADAS"),
                 ("obsoletas", "VARIABLES OBSOLETAS (SMTP ANTIGUO / OCR / LEGADAS)"),
             ]
+            known_cats = {cid for cid, _ in cats}
+
+            grouped: dict[str, list[tuple[str, str, str, bool]]] = {cid: [] for cid, _ in cats}
+            applied_values: list[tuple[str, str, bool]] = []
+            for item in vars_list:
+                if not isinstance(item, dict):
+                    continue
+                clave = str(item.get("clave") or "").replace("\r", "").replace("\n", "").strip().upper()
+                if not clave:
+                    continue
+                if not _ENV_KEY_RE.match(clave):
+                    return {"status": "error", "message": f"Nombre de variable .env inválido: '{clave}'."}
+                raw_valor = str(item.get("valor") or "").replace("\r", "").replace("\n", "").strip()
+                keep_secret = bool(item.get("mantenerSecreto", False))
+                clear_secret = bool(item.get("limpiarSecreto", False))
+                if not raw_valor and keep_secret and not clear_secret:
+                    raw_valor = str(existing_env.get(clave) or os.getenv(clave) or "").strip()
+                desc = str(item.get("descripcion") or "").replace("\r", " ").replace("\n", " ").strip()
+                activa = bool(item.get("activa", True))
+                cat = str(item.get("categoria") or "").strip().lower()
+                if cat not in known_cats:
+                    cat = "custom"
+                grouped[cat].append((clave, raw_valor, desc, activa))
+                applied_values.append((clave, raw_valor, activa))
 
             for cat_id, cat_title in cats:
-                cat_vars = [v for v in vars_list if v.get("categoria") == cat_id]
+                cat_vars = grouped[cat_id]
                 if not cat_vars:
                     continue
                 lines.append(f"# {cat_title}")
-                for item in cat_vars:
-                    clave = item.get("clave", "").strip().upper()
-                    valor = item.get("valor", "").strip()
-                    desc = item.get("descripcion", "")
-                    activa = item.get("activa", True)
-                    if not clave:
-                        continue
+                for clave, valor, desc, activa in cat_vars:
                     if desc:
                         lines.append(f"# {desc}")
+                    formatted_val = self._format_env_value(valor)
                     if activa:
-                        lines.append(f"{clave}={valor}")
+                        lines.append(f"{clave}={formatted_val}")
                     else:
-                        lines.append(f"# [DESACTIVADA] {clave}={valor}")
+                        lines.append(f"# [DESACTIVADA] {clave}={formatted_val}")
                 lines.append("")
 
-            for item in vars_list:
-                k = str(item.get("clave") or "").strip().upper()
-                val = str(item.get("valor") or "").strip()
-                act = item.get("activa", True)
+            for k, val, act in applied_values:
                 if k and (not act or not val):
                     os.environ.pop(k, None)
 
-            with open(ENV_FILE_PATH, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines).strip() + "\n")
+            _atomic_write_text(ENV_FILE_PATH, "\n".join(lines).strip() + "\n")
 
             from itacamba_reportes.core.settings import EnvConfig
             from itacamba_reportes.core.db.connection import set_engine
@@ -1915,9 +2112,7 @@ class BotBridge:
         # Persiste en disco los perfiles de ejecución editados por el usuario.
         try:
             data = json.loads(profiles_json) if isinstance(profiles_json, str) else profiles_json
-            PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(PROFILES_PATH, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            _atomic_write_text(PROFILES_PATH, json.dumps(data, indent=2, ensure_ascii=False))
             return {"status": "ok", "message": "Perfiles de ejecución guardados correctamente."}
         except Exception as exc:
             return {"status": "error", "message": f"Error guardando perfiles: {exc}"}
@@ -1947,9 +2142,7 @@ class BotBridge:
                     return {"status": "error", "message": "Las agendas de los perfiles tienen un formato inválido."}
             elif not isinstance(data.get("asignaciones", {}), dict):
                 return {"status": "error", "message": "El calendario tiene un formato inválido."}
-            CALENDAR_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(CALENDAR_PATH, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            _atomic_write_text(CALENDAR_PATH, json.dumps(data, indent=2, ensure_ascii=False))
             return {"status": "ok", "message": "Calendario de ejecución guardado."}
         except Exception as exc:
             return {"status": "error", "message": f"Error guardando calendario: {exc}"}
@@ -1968,88 +2161,10 @@ class BotBridge:
         # Persiste en disco las tareas y configuraciones de descarga de SAP.
         try:
             data = json.loads(tasks_json) if isinstance(tasks_json, str) else tasks_json
-            SAP_TASKS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(SAP_TASKS_PATH, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            _atomic_write_text(SAP_TASKS_PATH, json.dumps(data, indent=2, ensure_ascii=False))
             return {"status": "ok", "message": "Configuración de descargas SAP guardada correctamente."}
         except Exception as exc:
             return {"status": "error", "message": f"Error guardando tareas SAP: {exc}"}
-
-    def _default_execution_profiles(self) -> list[dict[str, Any]]:
-        today_iso = datetime.now().strftime("%Y-%m-%d")
-        thirty_days_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-        month_start_iso = datetime.now().replace(day=1).strftime("%Y-%m-%d")
-
-        return [
-            {
-                "id": "diaria",
-                "nombre": "Corrida Diaria Matutina",
-                "descripcion": "Corte a ayer (< hoy). Genera y actualiza los reportes comerciales al inicio de jornada.",
-                "modo": "diaria",
-                "incluirHoy": False,
-                "frecuencia": "diaria",
-                "horaFija": "06:00",
-                "horaInicioVentana": "06:00",
-                "horaFinVentana": "22:00",
-                "intervaloHoras": 24,
-                "diasSemana": ["L", "M", "X", "J", "V"],
-                "periodoTipo": "ayer",
-                "fechaDesde": thirty_days_ago,
-                "fechaHasta": today_iso,
-                "activa": True,
-            },
-            {
-                "id": "cierre",
-                "nombre": "Cierre Contable de Fin de Mes",
-                "descripcion": "Incluye el día de corte completo para consolidar el mes cerrado con base GD20.",
-                "modo": "cierre",
-                "incluirHoy": True,
-                "frecuencia": "diaria",
-                "horaFija": "20:00",
-                "horaInicioVentana": "18:00",
-                "horaFinVentana": "23:59",
-                "intervaloHoras": 24,
-                "diasSemana": ["L", "M", "X", "J", "V", "S", "D"],
-                "periodoTipo": "mes_completo",
-                "fechaDesde": month_start_iso,
-                "fechaHasta": today_iso,
-                "activa": False,
-            },
-            {
-                "id": "periodica",
-                "nombre": "Ciclo Intradía (Cada 4 Horas)",
-                "descripcion": "Repite ejecuciones automáticas en ventana operativa de 08:00 a 18:00.",
-                "modo": "diaria",
-                "incluirHoy": False,
-                "frecuencia": "intervalo",
-                "horaFija": "08:00",
-                "horaInicioVentana": "08:00",
-                "horaFinVentana": "18:00",
-                "intervaloHoras": 4,
-                "diasSemana": ["L", "M", "X", "J", "V"],
-                "periodoTipo": "ayer",
-                "fechaDesde": thirty_days_ago,
-                "fechaHasta": today_iso,
-                "activa": False,
-            },
-            {
-                "id": "rango",
-                "nombre": "Reproceso de Rango Libre",
-                "descripcion": "Rango de fechas y parámetros manuales para auditorías o reprocesos.",
-                "modo": "rango",
-                "incluirHoy": True,
-                "frecuencia": "manual",
-                "horaFija": "12:00",
-                "horaInicioVentana": "00:00",
-                "horaFinVentana": "23:59",
-                "intervaloHoras": 24,
-                "diasSemana": ["L", "M", "X", "J", "V"],
-                "periodoTipo": "manual",
-                "fechaDesde": (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"),
-                "fechaHasta": today_iso,
-                "activa": False,
-            },
-        ]
 
     def _default_sap_tasks(self) -> list[dict[str, Any]]:
         return [
@@ -2103,17 +2218,6 @@ class BotBridge:
             },
         ]
 
-    def save_mapping(self, modulo: str, mapping_json: str) -> dict[str, Any]:
-        try:
-            data = json.loads(mapping_json) if isinstance(mapping_json, str) else mapping_json
-            MAPPINGS_DIR.mkdir(parents=True, exist_ok=True)
-            target = MAPPINGS_DIR / f"{modulo.lower()}_mapping.json"
-            with open(target, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            return {"status": "ok", "message": f"Mapeo de {modulo.upper()} persistido en storage/mappings."}
-        except Exception as exc:
-            return {"status": "error", "message": f"Error guardando mapeo: {exc}"}
-
     def open_folder(self, path_key: str) -> dict[str, Any]:
         from itacamba_reportes.core.settings import is_excel_filepath
 
@@ -2134,46 +2238,65 @@ class BotBridge:
     def open_file_excel(self, file_name: str) -> dict[str, Any]:
         from itacamba_reportes.core.settings import is_excel_filepath
 
+        clean_name = Path(str(file_name or "").strip()).name
+        if not clean_name:
+            return {"status": "error", "message": "Nombre de archivo inválido."}
+
         paths = self._resolve_storage_paths()
-        search_roots: list[Path] = []
-        for key in (
+        keys = (
             "PATH_OUT_VENTAS",
             "PATH_OUT_DESPACHO_MES",
             "PATH_HISTORIAL_VENTAS",
             "PATH_REPORTES_SALIDA",
             "PATH_INSUMOS_FIJOS",
-        ):
+        )
+        configured_files: list[Path] = []
+        search_roots: list[Path] = []
+        for key in keys:
             raw = (paths.get(key) or "").strip()
             if not raw:
                 continue
             p = Path(raw)
-            if is_excel_filepath(p) and (p.name.lower() == file_name.lower() or p.stem.lower() in file_name.lower()):
-                if p.exists():
-                    try:
-                        os.startfile(str(p))
-                        return {"status": "ok", "path": str(p)}
-                    except Exception as exc:
-                        return {"status": "error", "message": str(exc)}
+            if is_excel_filepath(p):
+                configured_files.append(p)
             root_dir = p.parent if is_excel_filepath(p) else p
             if root_dir.exists() and root_dir not in search_roots:
                 search_roots.append(root_dir)
 
-        if not search_roots:
+        target: Path | None = None
+        # 1. Coincidencia exacta por nombre en archivos configurados o dentro de carpetas
+        for p in configured_files:
+            if p.name.lower() == clean_name.lower() and p.exists():
+                target = p
+                break
+
+        if target is None and not search_roots:
             return {"status": "error", "message": "No hay rutas de salida configuradas en .env (PATH_OUT_VENTAS / PATH_OUT_DESPACHO_MES / PATH_HISTORIAL_VENTAS)."}
 
-        target: Path | None = None
-        for root_dir in search_roots:
-            cand = root_dir / file_name
-            if cand.exists():
-                target = cand
-                break
-            matches = list(root_dir.glob(f"*{file_name.replace('.xlsx', '')}*.xlsx"))
-            if matches:
-                target = matches[0]
-                break
+        if target is None:
+            for root_dir in search_roots:
+                cand = root_dir / clean_name
+                if cand.exists():
+                    target = cand
+                    break
+
+        # 2. Respaldo por stem o coincidencia parcial solo si no existió nombre exacto
+        if target is None:
+            clean_stem = Path(clean_name).stem.lower()
+            for p in configured_files:
+                if p.stem.lower() == clean_stem and p.exists():
+                    target = p
+                    break
+        if target is None:
+            escaped_stem = glob.escape(Path(clean_name).stem)
+            for root_dir in search_roots:
+                matches = sorted(root_dir.glob(f"*{escaped_stem}*.xlsx"))
+                if matches:
+                    target = matches[0]
+                    break
 
         if target is None or not target.exists():
-            return {"status": "not_found", "message": f"El archivo {file_name} no existe en las rutas configuradas."}
+            return {"status": "not_found", "message": f"El archivo {clean_name} no existe en las rutas configuradas."}
 
         try:
             os.startfile(str(target))
@@ -2208,11 +2331,20 @@ class BotBridge:
                 seen_entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
             for entry in seen_entries:
-                size_kb = entry.stat().st_size / 1024
+                st = entry.stat()
+                size_kb = st.st_size / 1024
                 size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
-                mtime = datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
 
-                sheets = list_excel_sheets(entry)[:4] or ["Data"]
+                cache_key = str(entry.resolve())
+                cached = self._sheet_cache.get(cache_key)
+                if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                    sheets = list(cached[2])
+                else:
+                    sheets = list_excel_sheets(entry)[:4] or ["Data"]
+                    if len(self._sheet_cache) >= 256:
+                        self._sheet_cache.clear()
+                    self._sheet_cache[cache_key] = (st.st_size, st.st_mtime_ns, list(sheets))
 
                 results.append({
                     "nombre": entry.name,
@@ -2239,21 +2371,26 @@ class BotBridge:
                     if not sline:
                         continue
 
-                    if "SAP" in sline.upper() and sline.startswith("#"):
-                        current_category = "sap"
-                        continue
-                    elif any(k in sline.upper() for k in ("DATABASE", "SQL", "DB")) and sline.startswith("#"):
-                        current_category = "db"
-                        continue
-                    elif any(k in sline.upper() for k in ("PATH", "ONEDRIVE", "RUTA")) and sline.startswith("#"):
-                        current_category = "rutas"
-                        continue
-                    elif any(k in sline.upper() for k in ("WEBHOOK", "NOTIFICACION", "ALERTA", "MAIL", "CORREO")) and sline.startswith("#"):
-                        current_category = "notificaciones"
-                        continue
-
                     if sline.startswith("#") and not sline.startswith("# [DESACTIVADA]"):
-                        current_comment = sline.lstrip("# ").strip()
+                        banner = sline.lstrip("# ").upper()
+                        if banner.startswith(("SAP GUI", "BASE DE DATOS", "RUTAS", "NOTIFICACIONES", "APIS", "VARIABLES PERSONALIZADAS", "VARIABLES OBSOLETAS")):
+                            if banner.startswith("SAP GUI"):
+                                current_category = "sap"
+                            elif banner.startswith("BASE DE DATOS"):
+                                current_category = "db"
+                            elif banner.startswith("RUTAS"):
+                                current_category = "rutas"
+                            elif banner.startswith("NOTIFICACIONES"):
+                                current_category = "notificaciones"
+                            elif banner.startswith("APIS"):
+                                current_category = "api"
+                            elif banner.startswith("VARIABLES OBSOLETAS"):
+                                current_category = "obsoletas"
+                            else:
+                                current_category = "custom"
+                            continue
+                        if not set(banner) <= {"=", "-", " "}:
+                            current_comment = sline.lstrip("# ").strip()
                         continue
 
                     activa = True
@@ -2266,6 +2403,14 @@ class BotBridge:
                         clave, valor = raw_pair.split("=", 1)
                         clave = clave.strip()
                         valor = valor.strip()
+                        if len(valor) >= 2 and (
+                            (valor.startswith("'") and valor.endswith("'"))
+                            or (valor.startswith('"') and valor.endswith('"'))
+                        ):
+                            quote_char = valor[0]
+                            valor = valor[1:-1]
+                            if quote_char == '"':
+                                valor = valor.replace('\\"', '"').replace('\\\\', '\\')
                         es_secreto = any(k in clave.upper() for k in ("PASS", "SECRET", "KEY", "TOKEN"))
 
                         result.append({

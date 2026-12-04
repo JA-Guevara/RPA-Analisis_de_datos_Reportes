@@ -32,12 +32,15 @@ class SapSessionManager:
     def kill_sap_processes() -> list[str]:
         # Cierra de forma forzada procesos colgados de SAP GUI y SAP Logon.
         killed: list[str] = []
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         for proc in ("saplogon.exe", "sapgui.exe"):
             try:
                 res = subprocess.run(
                     ["taskkill", "/F", "/IM", proc, "/T"],
                     capture_output=True,
                     text=True,
+                    timeout=10,
+                    creationflags=creation_flags,
                 )
                 if res.returncode == 0:
                     killed.append(proc)
@@ -114,6 +117,24 @@ class SapSessionManager:
                 time.sleep(0.5)
         raise SapConnectionError(f"Tiempo de espera agotado ({wait_timeout}s) esperando a SAP Logon / SAPGUI")
 
+    def _find_matching_connection(self, target_ambient: str) -> Any | None:
+        conns = getattr(self._application, "Connections", None)
+        count = int(getattr(conns, "Count", 0) or 0)
+        if count <= 0:
+            return None
+        target_low = target_ambient.strip().lower()
+        for idx in range(count):
+            try:
+                conn = self._application.Children(idx)
+                desc = str(getattr(conn, "Description", "") or "").strip().lower()
+                if target_low and (desc == target_low or target_low in desc or desc in target_low):
+                    return conn
+            except Exception:
+                continue
+        if count == 1:
+            return self._application.Children(self.connection_index)
+        return None
+
     def open_connection(self, ambient: str | None = None, sync: bool = True) -> Any:
         # Abre una conexion hacia el ambiente SAP especificado por nombre exacto en SAP Logon.
         from itacamba_reportes.core.settings import EnvConfig
@@ -129,15 +150,27 @@ class SapSessionManager:
             sap_gui_auto = win32com.client.GetObject("SAPGUI")
             self._application = sap_gui_auto.GetScriptingEngine
 
-        if self._application.Connections.Count == 0:
+        matched_conn = self._find_matching_connection(target_ambient)
+        if matched_conn is None:
             self._connection = self._application.OpenConnection(target_ambient, sync)
         else:
-            self._connection = self._application.Children(self.connection_index)
+            self._connection = matched_conn
 
         time.sleep(1.0)
         self._session = self._connection.Children(self.session_index)
         logger.info("Sesion de SAP vinculada en conexion al ambiente '%s'", target_ambient)
         return self._session
+
+    def wait_until_not_busy(self, timeout: float = 15.0, step: float = 0.2) -> bool:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            try:
+                if not bool(getattr(self.session, "Busy", False)):
+                    return True
+            except Exception:
+                return True
+            time.sleep(step)
+        return False
 
     def ensure_connected_and_ready(
         self,
@@ -161,10 +194,15 @@ class SapSessionManager:
         session = self.open_connection(target_ambient)
         self.maximize()
 
-        time.sleep(1.0)
+        self.wait_until_not_busy(timeout=5.0)
         wnd_title = ""
+        usr_connected = ""
         try:
             wnd_title = session.ActiveWindow.Text or ""
+        except Exception:
+            pass
+        try:
+            usr_connected = str(getattr(getattr(session, "Info", None), "User", "") or "").strip()
         except Exception:
             pass
 
@@ -176,8 +214,8 @@ class SapSessionManager:
                 user=EnvConfig.SAP_USER,
                 password=EnvConfig.SAP_PASSWORD,
             )
-        elif "Easy Access" in wnd_title or "Menú" in wnd_title:
-            logger.info("SSO activo detectado en SAP (%s). Sesion lista.", wnd_title)
+        elif usr_connected or "Easy Access" in wnd_title or "Menú" in wnd_title:
+            logger.info("SSO activo detectado en SAP (%s, usuario=%s). Sesion lista.", wnd_title, usr_connected or "SSO")
         else:
             execute_login(
                 self,

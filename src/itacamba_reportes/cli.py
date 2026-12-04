@@ -27,6 +27,7 @@ from itacamba_reportes.outputs.despacho_bi.pipeline import run_pipeline as run_d
 from itacamba_reportes.outputs.despacho_mes.pipeline import run_pipeline as run_despacho_mes
 from itacamba_reportes.core.audit.period_control import (
     consume_historial_export_periods,
+    get_cycle_target_period,
     record_daily_snapshot,
 )
 from itacamba_reportes.outputs.historial_ventas.export import (
@@ -43,6 +44,7 @@ def export_all_reports_parallel(
     corte_fecha: str | None = None,
     is_fin_de_mes: bool = False,
     force_historial: bool = False,
+    incluir_hasta: bool = False,
 ) -> None:
     logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx)...")
     t_exp = perf_counter()
@@ -51,10 +53,29 @@ def export_all_reports_parallel(
     from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
     from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes
 
+    cycle_period = get_cycle_target_period()
+    period_kw: dict[str, int] = {"anio": cycle_period[0], "mes": cycle_period[1]} if cycle_period is not None else {}
+
+    def _run_dmes() -> Path:
+        if cycle_period is not None:
+            return export_despacho_mes(
+                corte_fecha=corte_fecha,
+                target_month=cycle_period,
+                incluir_hasta=incluir_hasta,
+                is_fin_de_mes=is_fin_de_mes,
+            )
+        if corte_fecha or is_fin_de_mes or incluir_hasta:
+            return export_despacho_mes(
+                corte_fecha=corte_fecha,
+                incluir_hasta=incluir_hasta,
+                is_fin_de_mes=is_fin_de_mes,
+            )
+        return export_despacho_mes()
+
     tasks = {
-        "VENTAS BI DF": lambda: get_ventas_bi_dataframe(from_history=False),
-        "DESPACHO BI DF": lambda: get_despacho_bi_dataframe(from_history=False),
-        "DESPACHO MES": lambda: export_despacho_mes(corte_fecha=corte_fecha) if corte_fecha else export_despacho_mes(),
+        "VENTAS BI DF": lambda: get_ventas_bi_dataframe(from_history=False, **period_kw),
+        "DESPACHO BI DF": lambda: get_despacho_bi_dataframe(from_history=False, **period_kw),
+        "DESPACHO MES": _run_dmes,
     }
 
     results: dict[str, object] = {}
@@ -73,16 +94,16 @@ def export_all_reports_parallel(
 
     df_ventas = results["VENTAS BI DF"]  # type: ignore[assignment]
     df_despachos = results["DESPACHO BI DF"]  # type: ignore[assignment]
-    ventas_path = export_ventas_mensual(df_ventas=df_ventas, df_despachos=df_despachos)
+    ventas_path = export_ventas_mensual(df_ventas=df_ventas, df_despachos=df_despachos, **period_kw)
     logger.info("Exportación completada: %s (hojas VENTAS BI y DESPACHOS BI del mes)", getattr(ventas_path, "name", ventas_path))
 
     try:
-        record_daily_snapshot(corte_fecha=corte_fecha)
+        record_daily_snapshot(corte_fecha=corte_fecha, **period_kw)
     except Exception as exc:
         logger.warning("No se pudo registrar snapshot diario en etl_daily_control: %s", exc)
 
     if is_fin_de_mes:
-        close_month_and_export_historial(export_excel=False)
+        close_month_and_export_historial(**period_kw, export_excel=False)
 
     pending_periods = consume_historial_export_periods()
     if pending_periods or is_fin_de_mes or force_historial:
@@ -136,6 +157,7 @@ def run_all(
         p_low, p_high, y_low, y_high, date_to_q = resolve_sap_period_bounds(
             fecha_desde=fecha_desde,
             corte_fecha=corte_fecha,
+            incluir_hoy=bool(incluir_hasta or is_fin_de_mes),
         )
         download_all_sap_inputs(
             p_low=p_low,
@@ -170,7 +192,10 @@ def run_all(
         run_ventas_bi(do_export=False, is_closure=is_fin_de_mes)
 
     def _step6_exports() -> None:
-        export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes)
+        exp_kw: dict[str, object] = {}
+        if incluir_hasta:
+            exp_kw["incluir_hasta"] = incluir_hasta
+        export_all_reports_parallel(corte_fecha=corte_fecha, is_fin_de_mes=is_fin_de_mes, **exp_kw)  # type: ignore[arg-type]
 
     steps: list[tuple[int, str, object]] = []
     if download_sap:
@@ -187,6 +212,7 @@ def run_all(
     ok = run_elt_cycle(
         steps,  # type: ignore[arg-type]
         on_step_error=lambda _n, name, _el, exc: failed_stage.append((name, exc)),
+        is_closure=is_fin_de_mes,
     )
     if not ok:
         if failed_stage:
@@ -211,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
         argv = ["clean-db"] + argv[2:]
     elif len(argv) >= 2 and argv[0] == "init" and argv[1] == "db":
         argv = ["init-db"] + argv[2:]
+    elif len(argv) >= 2 and argv[0] == "reset" and argv[1] == "db":
+        argv = ["reset-db"] + argv[2:]
     elif len(argv) >= 2 and argv[0] == "test" and argv[1] == "db":
         argv = ["test-db"] + argv[2:]
     elif len(argv) >= 2 and argv[0] == "test" and argv[1] == "sap":
@@ -221,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
         argv = ["clean-db"] + argv[1:]
     elif argv and argv[0] in ("init_db", "initdb"):
         argv = ["init-db"] + argv[1:]
+    elif argv and argv[0] in ("reset_db", "resetdb"):
+        argv = ["reset-db"] + argv[1:]
     elif argv and argv[0] in ("test_db", "testdb"):
         argv = ["test-db"] + argv[1:]
     elif argv and argv[0] in ("test_sap", "testsap"):
@@ -256,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--drop", action="store_true", help="Elimina las tablas por completo (DROP) en lugar de solo vaciarlas (TRUNCATE/DELETE).")
     p_init = subparsers.add_parser("init-db", help="Aplica las migraciones Alembic pendientes y asegura todas las tablas.")
     p_init.add_argument("--reset-alembic", action="store_true", help="Reinicia tabla de versiones de Alembic para forzar ejecución limpia.")
+    p_reset = subparsers.add_parser("reset-db", help="Elimina todas las tablas y recrea el esquema completo desde cero (migración base).")
+    p_reset.add_argument("--force", "-y", action="store_true", help="Omite la confirmación interactiva.")
     p_ref = subparsers.add_parser("run-referencias", help="Pipeline REFERENCIAS -> tablas int_ref_*.")
     p_ref.add_argument("--force", action="store_true", help="Fuerza re-ingesta ignorando cache.")
     p_cartera = subparsers.add_parser("run-cartera", help="Pipeline CARTERA -> stg_cartera + int_cartera.")
@@ -269,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_gd20 = subparsers.add_parser("run-gd20", help="Pipeline GD20 (BASE PANEL) -> int_gd20 + int_ventas_bi.")
     p_gd20.add_argument("--fin-de-mes", action="store_true", help="Conserva las filas de la fecha actual para cierre.")
+    p_gd20.add_argument("--incluir-hoy", action="store_true", help="Incluye la fecha de corte sin marcar cierre mensual.")
     p_gd20.add_argument("--force", action="store_true", help="Fuerza la ejecución completa (compatibilidad).")
     p_gd20.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD para excluir filas de esa fecha en adelante.")
 
@@ -282,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     p_load_hist.add_argument("--file", default=None, help="Ruta manual de HISTORIAL VENTAS.xlsx (por defecto PATH_HISTORIAL_VENTAS).")
     p_load_hist.add_argument("--before", default=None, help="Importar solo períodos anteriores a YYYY-MM (ej: 2026-12).")
     p_load_hist.add_argument("--replace-all", action="store_true", help="Reemplaza todo el histórico existente en BD.")
+    p_load_hist.add_argument("--force-closed", action="store_true", help="Permite reemplazar explícitamente períodos ya cerrados (CLOSED).")
     p_close_m = subparsers.add_parser("close-month", help="Sella el mes en curso como CLOSED en etl_period_control y regenera HISTORIAL VENTAS.xlsx.")
     p_close_m.add_argument("--year", type=int, default=None, help="Año del período a consolidar.")
     p_close_m.add_argument("--month", type=int, default=None, help="Mes del período a consolidar (1..12).")
@@ -333,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             close_at_end = not bool(args.keep_open)
 
             if tx == "cartera":
+                logger.warning("CARTERA.xlsx no cuenta con script SAP GUI automatizado; llega por correo automático a dinamicos/.")
                 resolved_target_dir = args.target_dir or EnvConfig.require_cartera_path()
                 CONFIG_CARTERA.to_download_config(target_dir=resolved_target_dir)
                 return 1
@@ -464,6 +499,17 @@ def main(argv: list[str] | None = None) -> int:
             upgrade_db(reset_alembic=getattr(args, "reset_alembic", False))
             return 0
 
+        if args.command == "reset-db":
+            from itacamba_reportes.core.db.schema import reset_db_from_scratch
+            if not getattr(args, "force", False):
+                confirm = input("ADVERTENCIA: Se ELIMINARAN todas las tablas y se recreará la BD desde cero. ¿Continuar? (s/N): ").strip().lower()
+                if confirm not in ("s", "si", "y", "yes"):
+                    logger.info("Operación cancelada por el usuario.")
+                    return 0
+            res = reset_db_from_scratch(reset_state=True)
+            logger.info("Base de datos recreada desde cero (%s): %d tablas previas eliminadas.", res["revision"], len(res["dropped_tables"]))  # type: ignore[arg-type]
+            return 0
+
         if args.command == "clean-db":
             from itacamba_reportes.core.db.schema import truncate_all_tables, drop_all_tables
             if not getattr(args, "force", False):
@@ -491,8 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run-proyeccion":
             run_proyeccion(force=getattr(args, "force", False))
         elif args.command == "run-gd20":
-            run_gd20(is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha, force=getattr(args, "force", False))
-            run_ventas_bi()
+            gd20_kw: dict[str, object] = {}
+            if getattr(args, "incluir_hoy", False):
+                gd20_kw["incluir_hasta"] = True
+            run_gd20(is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha, force=getattr(args, "force", False), **gd20_kw)  # type: ignore[arg-type]
+            run_ventas_bi(is_closure=args.fin_de_mes)
         elif args.command == "run-ventas-bi":
             run_ventas_bi()
         elif args.command == "run-despacho-bi":
@@ -512,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
                 file_path=Path(args.file) if args.file else None,
                 only_before_period=only_before,
                 replace_all=bool(args.replace_all),
+                force_closed=bool(args.force_closed),
             )
             logger.info("Histórico cargado exitosamente: %s", res)
         elif args.command == "close-month":

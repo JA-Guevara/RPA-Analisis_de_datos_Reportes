@@ -41,6 +41,7 @@ class QueryStgModel(Base, TimestampsMixin):
 class QueryIntModel(Base, TimestampsMixin):
     __tablename__ = "int_query"
     __table_args__ = (
+        Index("ix_int_query_anio_mes", "anio", "mes"),
         Index("ix_int_query_pedido", "nro_pedido"),
         Index("ix_int_query_destinatario", "cod_destinatario"),
         Index("ix_int_query_fecha", "dia"),
@@ -76,5 +77,5 @@ class QueryIntModel(Base, TimestampsMixin):
     despacho_t = Column(Numeric(18, 4))
     traslados_t = Column(Numeric(18, 4))
     centro_distribucion = Column(String(100))
-    localidad = Column(String(100))
+    localidad = Column(String(200))
     departamento = Column(String(100))

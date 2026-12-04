@@ -30,13 +30,14 @@ def _wait_for_alv_after_f8(
     logger.info("Esperando respuesta de %s en SAP tras F8...", transaction)
     elapsed = 0.0
     step = 0.5
+    no_data_tokens = ("no se han seleccionado datos", "no data selected", "no items selected", "sin datos")
     while elapsed < timeout:
         msg = session_manager.get_status_message()
         if isinstance(msg, tuple) and len(msg) == 2:
             msg_type, msg_text = msg
             if msg_type in ("E", "A") and msg_text:
                 raise SapExportError(f"SAP rechazó la ejecución de {transaction}: {msg_text}")
-            if msg_type == "S" and "no se han seleccionado datos" in msg_text.lower():
+            if msg_type == "S" and any(tok in str(msg_text or "").lower() for tok in no_data_tokens):
                 raise SapExportError(f"SAP no devolvió datos en {transaction}: {msg_text}")
 
         if session_manager.element_exists(sel.gd20.btn_choose_layout, timeout=0.0) or \
@@ -45,6 +46,10 @@ def _wait_for_alv_after_f8(
 
         time.sleep(step)
         elapsed += step
+
+    raise SapExportError(
+        f"Tiempo de espera agotado ({timeout:.0f}s) esperando respuesta ALV en {transaction} tras ejecutar F8."
+    )
 
 
 def finalize_sap_session(
@@ -96,21 +101,52 @@ def execute_download_report(
         if session_manager.element_exists(sel.query.sociedad, timeout=3.0):
             session_manager.set_text(sel.query.sociedad, str(soc))
 
-        if config.date_from and session_manager.element_exists(sel.query.fecha_desde, timeout=2.0):
-            session_manager.set_text(sel.query.fecha_desde, str(config.date_from))
-        elif config.date_from and session_manager.element_exists(sel.query.fecha_desde_legacy, timeout=1.0):
-            session_manager.set_text(sel.query.fecha_desde_legacy, str(config.date_from))
+        date_from_set = True
+        if config.date_from:
+            if session_manager.element_exists(sel.query.fecha_desde, timeout=2.0):
+                session_manager.set_text(sel.query.fecha_desde, str(config.date_from))
+            elif session_manager.element_exists(sel.query.fecha_desde_legacy, timeout=1.0):
+                session_manager.set_text(sel.query.fecha_desde_legacy, str(config.date_from))
+            else:
+                date_from_set = False
 
-        if config.date_to and session_manager.element_exists(sel.query.fecha_hasta, timeout=2.0):
-            session_manager.set_text(sel.query.fecha_hasta, str(config.date_to))
-        elif config.date_to and session_manager.element_exists(sel.query.fecha_hasta_legacy, timeout=1.0):
-            session_manager.set_text(sel.query.fecha_hasta_legacy, str(config.date_to))
+        date_to_set = True
+        if config.date_to:
+            if session_manager.element_exists(sel.query.fecha_hasta, timeout=2.0):
+                session_manager.set_text(sel.query.fecha_hasta, str(config.date_to))
+            elif session_manager.element_exists(sel.query.fecha_hasta_legacy, timeout=1.0):
+                session_manager.set_text(sel.query.fecha_hasta_legacy, str(config.date_to))
+            else:
+                date_to_set = False
+
+        if (config.date_from and not date_from_set) or (config.date_to and not date_to_set):
+            fallback_ok = session_manager.set_selection_field_by_label(
+                labels=("fecha salida", "fecha", "fecha contabilización", "date"),
+                value_low=str(config.date_from or config.date_to),
+                value_high=str(config.date_to) if config.date_to else None,
+                field_hint_tokens=("budat", "erdat", "wadat"),
+            )
+            if not fallback_ok and config.date_to:
+                raise SapExportError(
+                    "No se encontró el campo de rango de fechas en ZVCSD381/Query; se aborta para evitar descarga sin filtro."
+                )
 
         disp = config.variant or "/IM"
         if session_manager.element_exists(sel.query.disposicion, timeout=2.0):
             session_manager.set_text(sel.query.disposicion, str(disp))
 
     elif is_gd20:
+        if (
+            config.period_low is not None
+            and config.period_high is not None
+            and str(config.period_low).isdigit()
+            and str(config.period_high).isdigit()
+            and int(config.period_low) > int(config.period_high)
+        ):
+            raise SapExportError(
+                f"Rango de períodos inválido para GD20 ({config.period_low}..{config.period_high}): LOW no puede ser mayor que HIGH en SAP."
+            )
+
         # Paso 2: Ledger si aplica
         if config.ledger and session_manager.element_exists(sel.gd20.ledger, timeout=5.0):
             session_manager.set_text(sel.gd20.ledger, str(config.ledger))
@@ -152,9 +188,23 @@ def execute_download_report(
                     config.variant or "default",
                 )
 
-        if config.period_low is not None and session_manager.element_exists(sel.gd20.period_low, timeout=5.0):
-            session_manager.set_text(sel.gd20.period_low, str(config.period_low))
-        if config.period_high is not None and session_manager.element_exists(sel.gd20.period_high, timeout=2.0):
+        if config.period_low is not None:
+            if session_manager.element_exists(sel.gd20.period_low, timeout=5.0):
+                session_manager.set_text(sel.gd20.period_low, str(config.period_low))
+                if config.period_high is not None and session_manager.element_exists(sel.gd20.period_high, timeout=2.0):
+                    session_manager.set_text(sel.gd20.period_high, str(config.period_high))
+            else:
+                per_updated = session_manager.set_selection_field_by_label(
+                    labels=("período contable", "periodo contable", "posting period", "período", "periodo"),
+                    value_low=str(config.period_low),
+                    value_high=str(config.period_high) if config.period_high is not None else str(config.period_low),
+                    field_hint_tokens=("poper", "rpmax"),
+                )
+                if not per_updated:
+                    raise SapExportError(
+                        "No se encontró el campo 'Período contable' en GD20; se aborta para evitar descargar el mes equivocado."
+                    )
+        elif config.period_high is not None and session_manager.element_exists(sel.gd20.period_high, timeout=2.0):
             session_manager.set_text(sel.gd20.period_high, str(config.period_high))
 
     # Paso 5: Ejecutar reporte F8 y esperar carga real del ALV
@@ -183,7 +233,7 @@ def execute_download_report(
 
                 chosen_row = config.layout_row
 
-                # Busqueda dinamica por nombre si fue provisto
+                # Busqueda dinamica por nombre si fue provisto (evita falso positivo cuando val_var es "")
                 target_name = (config.layout_name or "").strip().lower()
                 if target_name:
                     try:
@@ -191,7 +241,7 @@ def execute_download_report(
                         for r in range(row_count):
                             val_var = str(grid.GetCellValue(r, "VARIANT") or "").strip().lower()
                             val_txt = str(grid.GetCellValue(r, "TEXT") or "").strip().lower()
-                            if target_name in val_var or target_name in val_txt or val_var in target_name:
+                            if (val_var and (target_name in val_var or val_var in target_name)) or (val_txt and target_name in val_txt):
                                 chosen_row = r
                                 logger.info("Layout '%s' encontrado dinámicamente en fila %d (%s)", config.layout_name, r, val_txt)
                                 break
@@ -200,7 +250,7 @@ def execute_download_report(
 
                 if chosen_row is None:
                     if target_name:
-                        logger.warning("Layout '%s' no encontrado en la grilla ALV; usando fila 0 como respaldo.", config.layout_name)
+                        raise SapExportError(f"Layout ALV requerido '{config.layout_name}' no encontrado en la grilla SAP.")
                     chosen_row = 0
 
                 logger.info("Seleccionando disposición ALV en fila %d...", chosen_row)
@@ -238,6 +288,8 @@ def execute_download_report(
                     time.sleep(1.0)
 
                 logger.info("Disposición ALV aplicada exitosamente.")
+            except SapExportError:
+                raise
             except Exception as exc:
                 logger.warning("No se pudo seleccionar disposición ALV: %s", exc)
         else:
@@ -309,7 +361,7 @@ def execute_download_report(
         # Paso 8: Retorno limpio al menu principal de SAP (SIN desloguear ni matar procesos)
         session_manager.return_to_main_menu()
 
-        # Paso 11: Resolucion del archivo recien exportado (sin confundirlo con uno viejo de ayer)
+        # Paso 11: Resolucion del archivo recien exportado y espera breve de estabilidad de tamano
         deadline = time.time() + 30.0
         while time.time() <= deadline:
             fresh_matches = [
@@ -320,6 +372,18 @@ def execute_download_report(
                 found_file = max(fresh_matches, key=lambda p: p.stat().st_mtime)
                 break
             time.sleep(0.5)
+
+        if found_file is not None:
+            try:
+                prev_sz = found_file.stat().st_size
+                for _ in range(6):
+                    time.sleep(0.2)
+                    cur_sz = found_file.stat().st_size
+                    if cur_sz > 0 and cur_sz == prev_sz:
+                        break
+                    prev_sz = cur_sz
+            except OSError:
+                pass
 
     if found_file is None:
         raise SapExportError(

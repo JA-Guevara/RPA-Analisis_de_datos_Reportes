@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime
 from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from itacamba_reportes.core.settings import EnvConfig
 
 _configured = False
+_DAILY_LOG_RE = re.compile(r"^ejecucion_(\d{4}-\d{2}-\d{2})\.log$")
 
 
 def _daily_log_namer(default_name: str) -> str:
@@ -19,8 +21,27 @@ def _daily_log_namer(default_name: str) -> str:
     return default_name
 
 
+class _DailyLogFileHandler(TimedRotatingFileHandler):
+    def getFilesToDelete(self) -> list[str]:
+        if self.backupCount <= 0:
+            return []
+        dir_name = Path(self.baseFilename).parent
+        if not dir_name.exists():
+            return []
+        matched: list[Path] = []
+        for entry in dir_name.iterdir():
+            if entry.is_file() and _DAILY_LOG_RE.match(entry.name):
+                matched.append(entry)
+        matched.sort(key=lambda p: p.name)
+        if len(matched) <= self.backupCount:
+            return []
+        return [str(p) for p in matched[: len(matched) - self.backupCount]]
+
+
 def _close_owned_handlers(logger_obj: logging.Logger) -> None:
     for h in list(logger_obj.handlers):
+        if not getattr(h, "_itacamba_owned", False):
+            continue
         logger_obj.removeHandler(h)
         if isinstance(h, logging.FileHandler):
             try:
@@ -65,6 +86,7 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
     console_handler.setLevel(level)
+    setattr(console_handler, "_itacamba_owned", True)
     handlers.append(console_handler)
 
     # Handler 2 y 3: Archivo rotativo por tamaño + rotación diaria automática a medianoche
@@ -80,11 +102,12 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
             )
             file_handler.setFormatter(formatter)
             file_handler.setLevel(level)
+            setattr(file_handler, "_itacamba_owned", True)
             handlers.append(file_handler)
             file_handlers.append(file_handler)
 
             daily_base_file = log_dir / f"ejecucion_{datetime.now().strftime('%Y-%m-%d')}.log"
-            daily_handler = TimedRotatingFileHandler(
+            daily_handler = _DailyLogFileHandler(
                 str(log_dir / "ejecucion.log"),
                 when="midnight",
                 interval=1,
@@ -95,27 +118,30 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
             daily_handler.namer = _daily_log_namer
             daily_handler.setFormatter(formatter)
             daily_handler.setLevel(level)
+            setattr(daily_handler, "_itacamba_owned", True)
             handlers.append(daily_handler)
             file_handlers.append(daily_handler)
             _ = daily_base_file
         except Exception as exc:
             print(f"[AVISO] No se pudieron inicializar archivos de log en {log_dir}: {exc}")
 
-    # Configurar app logger
+    # Configurar app logger preservando handlers externos (como UiLogHandler)
     app_logger.setLevel(level)
-    app_logger.handlers.clear()
+    _close_owned_handlers(app_logger)
     for h in handlers:
         app_logger.addHandler(h)
     app_logger.propagate = False
 
-    # Configurar alembic logger para guardar migraciones en los archivos de log
+    # Configurar alembic logger sin propagar para evitar duplicados en archivos
     alembic_logger = logging.getLogger("alembic")
+    _close_owned_handlers(alembic_logger)
+    alembic_logger.propagate = False
     for fh in file_handlers:
         alembic_logger.addHandler(fh)
 
-    # Configurar root logger
+    # Configurar root logger preservando handlers externos
     root_logger.setLevel(level)
-    root_logger.handlers.clear()
+    _close_owned_handlers(root_logger)
     for h in handlers:
         root_logger.addHandler(h)
 

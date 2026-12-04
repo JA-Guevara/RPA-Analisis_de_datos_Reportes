@@ -66,6 +66,8 @@ class WebhookMailService:
         clean_key = (key or "").strip()
         if not clean_url or not clean_key:
             raise ValueError("Faltan MAIL_WEBHOOK_URL o MAIL_WEBHOOK_KEY en .env")
+        if not clean_url.lower().startswith(("https://", "http://")):
+            raise ValueError("MAIL_WEBHOOK_URL debe iniciar con https:// o http://")
         self._url = clean_url
         self._key = clean_key
         self._timeout = max(5, int(timeout or 30))
@@ -188,8 +190,13 @@ def notify_error_alert_from_env(
     if not url or not key:
         return {"sent": False, "reason": "webhook_not_configured"}
 
-    alert_enabled = str(os.getenv("MAIL_ALERT_ON_ERROR") or EnvConfig.MAIL_ALERT_ON_ERROR or "yes").strip().lower()
-    if not force and alert_enabled in {"0", "false", "no", "off"}:
+    env_flag = os.getenv("MAIL_ALERT_ON_ERROR")
+    raw_flag: Any = env_flag if env_flag not in (None, "") else EnvConfig.MAIL_ALERT_ON_ERROR
+    if isinstance(raw_flag, bool):
+        is_enabled = raw_flag
+    else:
+        is_enabled = str(raw_flag if raw_flag not in (None, "") else "yes").strip().lower() not in {"0", "false", "no", "off"}
+    if not force and not is_enabled:
         return {"sent": False, "reason": "alerts_disabled"}
 
     to_list = parse_recipient_list(
@@ -207,7 +214,10 @@ def notify_error_alert_from_env(
     if not to_list:
         return {"sent": False, "reason": "no_recipients"}
 
-    timeout = int(os.getenv("MAIL_WEBHOOK_TIMEOUT") or EnvConfig.MAIL_WEBHOOK_TIMEOUT or 30)
+    try:
+        timeout = int(os.getenv("MAIL_WEBHOOK_TIMEOUT") or EnvConfig.MAIL_WEBHOOK_TIMEOUT or 30)
+    except (TypeError, ValueError):
+        timeout = 30
     category, suggested_action = classify_alert_category(error_message)
     asunto = f"[ALERTA BOT REPORTES] {category} — {stage}"
     cuerpo_html = build_error_email_html(

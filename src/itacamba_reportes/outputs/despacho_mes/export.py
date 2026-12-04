@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import logging
 from pathlib import Path
 import pandas as pd
@@ -19,6 +19,8 @@ def export_despacho_mes(
     corte_fecha: date | str | None = None,
     target_month: tuple[int, int] | None = None,
     timestamped: bool = False,
+    incluir_hasta: bool = False,
+    is_fin_de_mes: bool = False,
 ) -> Path:
     logger.info("Exportando DESPACHO MES a Excel...")
 
@@ -28,8 +30,9 @@ def export_despacho_mes(
         rep_year, rep_month = int(target_month[0]), int(target_month[1])
     elif corte_fecha:
         try:
-            c_dt = date.fromisoformat(corte_fecha) if isinstance(corte_fecha, str) else corte_fecha
-            rep_month, rep_year = int(c_dt.month), int(c_dt.year)
+            c_dt = date.fromisoformat(str(corte_fecha)[:10]) if isinstance(corte_fecha, str) else corte_fecha
+            eff_dt = c_dt if (incluir_hasta or is_fin_de_mes) else (c_dt - timedelta(days=1))
+            rep_month, rep_year = int(eff_dt.month), int(eff_dt.year)
         except Exception:
             pass
 
@@ -37,19 +40,12 @@ def export_despacho_mes(
         # Detectar el mes y año real del lote de datos procesados (int_query o int_gd20)
         with engine.connect() as conn:
             try:
-                row = conn.execute(text("""
-                    SELECT 
-                        COALESCE(
-                            (SELECT TOP 1 mes FROM int_query WHERE mes IS NOT NULL ORDER BY id DESC),
-                            (SELECT TOP 1 mes FROM int_gd20 WHERE mes IS NOT NULL ORDER BY id DESC),
-                            MONTH(GETDATE())
-                        ) AS report_month,
-                        COALESCE(
-                            (SELECT TOP 1 anio FROM int_query WHERE anio IS NOT NULL ORDER BY id DESC),
-                            (SELECT TOP 1 anio FROM int_gd20 WHERE anio IS NOT NULL ORDER BY id DESC),
-                            YEAR(GETDATE())
-                        ) AS report_year
-                """)).fetchone()
+                is_mssql = getattr(conn.dialect, "name", "") == "mssql"
+                top_clause = "TOP 1 " if is_mssql else ""
+                limit_clause = "" if is_mssql else " LIMIT 1"
+                row_q = conn.execute(text(f"SELECT {top_clause}mes, anio FROM [int_query] WHERE mes IS NOT NULL AND anio IS NOT NULL ORDER BY id DESC{limit_clause}")).fetchone()
+                row_g = None if row_q else conn.execute(text(f"SELECT {top_clause}mes, anio FROM [int_gd20] WHERE mes IS NOT NULL AND anio IS NOT NULL ORDER BY id DESC{limit_clause}")).fetchone()
+                row = row_q or row_g
                 rep_month = int(row[0]) if row and row[0] else datetime.now().month
                 rep_year = int(row[1]) if row and row[1] else datetime.now().year
             except Exception:

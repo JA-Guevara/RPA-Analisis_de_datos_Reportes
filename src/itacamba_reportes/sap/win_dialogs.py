@@ -340,6 +340,15 @@ def get_running_excel_pids() -> set[int]:
             ]
 
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
         if not snap or snap == invalid_handle:
             return set()
@@ -436,7 +445,13 @@ def _title_matches_target(title: str, target_names: set[str], target_stems: set[
     title_l = (title or "").strip().lower()
     if not title_l:
         return False
-    return any(tok in title_l for tok in (target_names | target_stems) if tok)
+    for name in target_names:
+        if title_l == name or title_l.startswith(f"{name} -") or title_l.startswith(f"{name} "):
+            return True
+    for stem in target_stems:
+        if title_l == stem or title_l.startswith(f"{stem} -") or title_l.startswith(f"{stem}."):
+            return True
+    return False
 
 
 def dismiss_excel_blocking_dialogs(candidate_pids: set[int] | None = None) -> int:

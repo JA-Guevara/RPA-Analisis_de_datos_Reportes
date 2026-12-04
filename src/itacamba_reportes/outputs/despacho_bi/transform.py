@@ -8,6 +8,7 @@ from sqlalchemy.engine import Engine
 from itacamba_reportes.core.audit.period_control import (
     ensure_period_writable,
     infer_dominant_period,
+    mark_historial_export_needed,
     prepare_period_transition,
     update_open_period_metrics,
 )
@@ -28,7 +29,7 @@ def transform_despacho_bi(is_closure: bool = False) -> int:
         return 0
 
     target_anio, target_mes = period
-    prepare_period_transition(target_anio, target_mes, is_closure=is_closure, eng=active_eng)
+    ensure_period_writable(target_anio, target_mes, eng=active_eng)
 
     sql_script = (
         SQL_PATH.read_text(encoding="utf-8")
@@ -36,14 +37,24 @@ def transform_despacho_bi(is_closure: bool = False) -> int:
         .replace("/* MES_CORTE */", str(int(target_mes)))
     )
 
+    promoted_prev: tuple[int, int] | None = None
     with active_eng.begin() as conn:
         ensure_period_writable(target_anio, target_mes, conn=conn)
         for stmt in sql_script.split(";"):
             cleaned = stmt.strip()
             if cleaned:
                 conn.execute(text(cleaned))
+        promoted_prev = prepare_period_transition(
+            target_anio,
+            target_mes,
+            is_closure=is_closure,
+            conn=conn,
+            defer_historial_mark=True,
+        )
+        update_open_period_metrics(target_anio, target_mes, conn=conn)
 
-    update_open_period_metrics(target_anio, target_mes, eng=active_eng)
+    if promoted_prev is not None:
+        mark_historial_export_needed(promoted_prev)
 
     with active_eng.connect() as conn:
         row = conn.execute(
