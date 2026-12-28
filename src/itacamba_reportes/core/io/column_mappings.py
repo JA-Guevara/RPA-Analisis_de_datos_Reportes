@@ -77,10 +77,22 @@ VENTAS_BI_MAPPING = {
     "dpto_pagador": "DPTO PAGADOR",
     "localidad_pagador": "LOCALIDAD PAGADOR",
     "codigo_cliente": "CÓDIGO CLIENTE",
-    "bonificaciones": "BONIFICACIONES",
+    "bonificaciones": "Bonificaciones",
     "centro_distribucion": "CENTRO DE DISTRIBUCIÓN",
     "zona_entrega": "ZONA DE ENTREGA",
     "nombre_destinatario": "NOMBRE DESTINATARIO",
+}
+
+# 3 columnas técnicas/internas de BASE PANEL que no existen en el contrato de Power BI (74 cols)
+VENTAS_BI_EXPORT_EXCLUDED_FIELDS: frozenset[str] = frozenset({
+    "numero_transporte",
+    "localidad_pagador",
+    "codigo_cliente",
+})
+
+# Mapeo oficial de salida para Power BI y VENTAS.xlsx (74 columnas exactas alineadas a HISTORIAL VENTAS [VENTAS])
+VENTAS_BI_EXPORT_MAPPING: dict[str, str] = {
+    k: v for k, v in VENTAS_BI_MAPPING.items() if k not in VENTAS_BI_EXPORT_EXCLUDED_FIELDS
 }
 
 # Mapeo oficial para DESPACHO MES (20 columnas alineadas al Libro1 Oficial)

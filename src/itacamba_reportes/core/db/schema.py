@@ -9,6 +9,7 @@ from alembic.script import ScriptDirectory
 
 from itacamba_reportes.core.db.base import Base
 from itacamba_reportes.core.db.connection import get_engine
+from itacamba_reportes.core.db.views import create_all_bi_views, drop_all_bi_views
 from itacamba_reportes.core.settings import EnvConfig
 from itacamba_reportes.core.audit.tracker import PipelineExecutionModel
 from itacamba_reportes.core.audit.period_control import DailyControlModel, PeriodControlModel
@@ -60,6 +61,7 @@ def sync_table_columns() -> None:
     insp = inspect(eng)
     targets = [
         ("int_despacho_bi", DispatchBiIntModel),
+        ("int_despacho_mes", DispatchMonthIntModel),
         ("int_query", QueryIntModel),
     ]
     for table_name, model_cls in targets:
@@ -99,6 +101,14 @@ def sync_table_indexes() -> None:
                 idx.create(bind=eng, checkfirst=True)
 
 
+def sync_bi_views(eng: object | None = None) -> list[str]:
+    db_eng = eng or get_engine()
+    with db_eng.begin() as conn:  # type: ignore[union-attr]
+        created = create_all_bi_views(conn, dialect_name=db_eng.dialect.name)  # type: ignore[union-attr]
+    logger.info("Vistas SQL BI sincronizadas (%d vistas): %s", len(created), ", ".join(created))
+    return created
+
+
 def ensure_all_tables_exist() -> None:
     from sqlalchemy import inspect
     eng = get_engine()
@@ -110,6 +120,7 @@ def ensure_all_tables_exist() -> None:
         logger.info("Tablas creadas exitosamente.")
     sync_table_columns()
     sync_table_indexes()
+    sync_bi_views(eng)
 
 
 def count_closed_periods(eng: Any | None = None) -> int:
@@ -159,7 +170,8 @@ def upgrade_db(reset_alembic: bool = False) -> None:
         raise RuntimeError(
             f"Alembic finalizó pero faltan tablas esperadas en BD: {missing}. Revisa el historial de migraciones."
         )
-    logger.info("Base de Datos en la version %s con todas las tablas sincronizadas", head_revision())
+    sync_bi_views(eng)
+    logger.info("Base de Datos en la version %s con todas las tablas y vistas BI sincronizadas", head_revision())
 
 
 def ensure_schema_current(auto_migrate: bool | None = None) -> None:
@@ -230,11 +242,7 @@ def drop_all_tables(reset_state: bool = True, allow_closed: bool = False) -> lis
     is_sqlite = eng.dialect.name == "sqlite"
     dropped = []
     with eng.begin() as conn:
-        for view_name in ("vw_ventas_bi", "vw_despacho_bi"):
-            if is_sqlite:
-                conn.execute(text(f"DROP VIEW IF EXISTS [{view_name}]"))
-            else:
-                conn.execute(text(f"IF OBJECT_ID('{view_name}', 'V') IS NOT NULL DROP VIEW [{view_name}]"))
+        drop_all_bi_views(conn, dialect_name=eng.dialect.name)
         for legacy_tbl in ("hist_ventas_bi", "hist_despacho_bi"):
             if is_sqlite:
                 conn.execute(text(f"DROP TABLE IF EXISTS [{legacy_tbl}]"))

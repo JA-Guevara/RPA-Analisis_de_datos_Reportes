@@ -48,15 +48,24 @@ def export_all_reports_parallel(
     force_historial: bool = False,
     incluir_hasta: bool = False,
 ) -> None:
-    logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx)...")
+    from itacamba_reportes.core.settings import EnvConfig
+
+    years_back = EnvConfig.VENTAS_EXCEL_ANIOS_ATRAS
+    logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx + TABLAS_INFORME_BOT.xlsx)...")
     t_exp = perf_counter()
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
     from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
-    from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes
+    from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes, export_tablas_informe_parcial
 
     cycle_period = get_cycle_target_period()
     period_kw: dict[str, int] = {"anio": cycle_period[0], "mes": cycle_period[1]} if cycle_period is not None else {}
+    window_kw: dict[str, object] = {
+        "from_history": years_back is None,
+        "years_back": years_back,
+    }
+    if cycle_period is not None:
+        window_kw["anio"] = cycle_period[0]
 
     def _run_dmes() -> Path:
         if cycle_period is not None:
@@ -65,18 +74,18 @@ def export_all_reports_parallel(
                 target_month=cycle_period,
                 incluir_hasta=incluir_hasta,
                 is_fin_de_mes=is_fin_de_mes,
-            )
+            )  # type: ignore[return-value]
         if corte_fecha or is_fin_de_mes or incluir_hasta:
             return export_despacho_mes(
                 corte_fecha=corte_fecha,
                 incluir_hasta=incluir_hasta,
                 is_fin_de_mes=is_fin_de_mes,
-            )
-        return export_despacho_mes()
+            )  # type: ignore[return-value]
+        return export_despacho_mes()  # type: ignore[return-value]
 
     tasks = {
-        "VENTAS BI DF": lambda: get_ventas_bi_dataframe(from_history=False, **period_kw),
-        "DESPACHO BI DF": lambda: get_despacho_bi_dataframe(from_history=False, **period_kw),
+        "VENTAS BI DF": lambda: get_ventas_bi_dataframe(**window_kw),  # type: ignore[arg-type]
+        "DESPACHO BI DF": lambda: get_despacho_bi_dataframe(**window_kw),  # type: ignore[arg-type]
         "DESPACHO MES": _run_dmes,
     }
 
@@ -96,8 +105,13 @@ def export_all_reports_parallel(
 
     df_ventas = results["VENTAS BI DF"]  # type: ignore[assignment]
     df_despachos = results["DESPACHO BI DF"]  # type: ignore[assignment]
-    ventas_path = export_ventas_mensual(df_ventas=df_ventas, df_despachos=df_despachos, **period_kw)
-    logger.info("Exportación completada: %s (hojas VENTAS BI y DESPACHOS BI del mes)", getattr(ventas_path, "name", ventas_path))
+    ventas_path = export_ventas_mensual(
+        df_ventas=df_ventas,
+        df_despachos=df_despachos,
+        years_back=years_back,
+        **({"anio": cycle_period[0]} if cycle_period is not None else {}),
+    )
+    logger.info("Exportación completada: %s (hojas VENTAS y DESPACHOS, ventana móvil)", getattr(ventas_path, "name", ventas_path))
 
     try:
         record_daily_snapshot(corte_fecha=corte_fecha, **period_kw)
@@ -107,10 +121,30 @@ def export_all_reports_parallel(
     if is_fin_de_mes:
         close_month_and_export_historial(**period_kw, export_excel=False)
 
+    try:
+        ti_kw: dict[str, object] = {}
+        if cycle_period is not None:
+            ti_kw["target_month"] = cycle_period
+        if corte_fecha:
+            ti_kw["corte_fecha"] = corte_fecha
+        if incluir_hasta:
+            ti_kw["incluir_hasta"] = incluir_hasta
+        if is_fin_de_mes:
+            ti_kw["is_fin_de_mes"] = is_fin_de_mes
+        ti_path = export_tablas_informe_parcial(**ti_kw)  # type: ignore[arg-type]
+        logger.info("Exportación completada: %s (hojas parciales Tablas de informe)", getattr(ti_path, "name", ti_path))
+    except Exception as exc:
+        logger.warning("No se pudo exportar TABLAS_INFORME_BOT.xlsx: %s", exc)
+
     pending_periods = consume_historial_export_periods()
-    if pending_periods or is_fin_de_mes or force_historial:
+    if force_historial or (EnvConfig.EXPORT_HISTORIAL_AUTOMATICO and (pending_periods or is_fin_de_mes)):
         hist_path = export_historial_ventas(from_history=True)
         logger.info("Actualización histórica completada: %s -> %s", getattr(hist_path, "name", hist_path), hist_path)
+    elif pending_periods or is_fin_de_mes:
+        logger.info(
+            "Período(s) cerrados y disponibles en SQL Server (dbo.vw_ventas_bi / dbo.vw_despacho_bi); "
+            "export automático de HISTORIAL VENTAS.xlsx omitido (EXPORT_HISTORIAL_AUTOMATICO=false)."
+        )
 
     logger.info("Todas las exportaciones completadas exitosamente en %.2fs", perf_counter() - t_exp)
 
@@ -126,8 +160,10 @@ _CLI_ALERT_COMMANDS = frozenset({
     "run-despacho-bi",
     "run-despacho-mes",
     "export-historial",
+    "export-tablas-informe",
     "load-historial",
     "close-month",
+    "sync-views",
     "run-all",
 })
 
@@ -305,8 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--force", "-y", action="store_true", help="Omite la confirmación interactiva.")
     p_clean.add_argument("--drop", action="store_true", help="Elimina las tablas por completo (DROP) en lugar de solo vaciarlas (TRUNCATE/DELETE).")
     p_clean.add_argument("--allow-closed", action="store_true", help="Permite ejecutar aunque existan períodos CERRADOS (CLOSED) en etl_period_control.")
-    p_init = subparsers.add_parser("init-db", help="Aplica las migraciones Alembic pendientes y asegura todas las tablas.")
+    p_init = subparsers.add_parser("init-db", help="Aplica las migraciones Alembic pendientes y asegura todas las tablas y vistas BI.")
     p_init.add_argument("--reset-alembic", action="store_true", help="Reinicia tabla de versiones de Alembic para forzar ejecución limpia.")
+    subparsers.add_parser("sync-views", help="Crea o actualiza en BD las vistas SQL oficiales para Power BI y Tablas de informe.")
     p_reset = subparsers.add_parser("reset-db", help="Elimina todas las tablas y recrea el esquema completo desde cero (migración base).")
     p_reset.add_argument("--force", "-y", action="store_true", help="Omite la confirmación interactiva.")
     p_reset.add_argument("--allow-closed", action="store_true", help="Permite ejecutar aunque existan períodos CERRADOS (CLOSED) en etl_period_control.")
@@ -333,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
     p_dmes.add_argument("--fin-de-mes", action="store_true", help="Incluye todos los días hasta el cierre.")
     p_dmes.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
     subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) desde tablas acumulativas.")
+    p_ti = subparsers.add_parser("export-tablas-informe", help="Exporta TABLAS_INFORME_BOT.xlsx (DESPACHO_MES2, RF INICIAL, RF PROYECCION cemento, PRECIO cerrado).")
+    p_ti.add_argument("--fin-de-mes", action="store_true", help="Usa el día de corte como cierre.")
+    p_ti.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
     p_load_hist = subparsers.add_parser("load-historial", help="Importa HISTORIAL VENTAS.xlsx inicial hacia int_ventas_bi e int_despacho_bi.")
     p_load_hist.add_argument("--file", default=None, help="Ruta manual de HISTORIAL VENTAS.xlsx (por defecto PATH_HISTORIAL_VENTAS).")
     p_load_hist.add_argument("--before", default=None, help="Importar solo períodos anteriores a YYYY-MM (ej: 2026-12).")
@@ -521,6 +561,11 @@ def main(argv: list[str] | None = None) -> int:
             upgrade_db(reset_alembic=getattr(args, "reset_alembic", False))
             return 0
 
+        if args.command == "sync-views":
+            from itacamba_reportes.core.db.schema import sync_bi_views
+            sync_bi_views()
+            return 0
+
         if args.command == "reset-db":
             from itacamba_reportes.core.db.schema import reset_db_from_scratch
             allow_closed = bool(getattr(args, "allow_closed", False))
@@ -574,6 +619,12 @@ def main(argv: list[str] | None = None) -> int:
             run_despacho_mes(is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha)
         elif args.command == "export-historial":
             export_historial_ventas(from_history=True)
+        elif args.command == "export-tablas-informe":
+            from itacamba_reportes.outputs.despacho_mes.export import export_tablas_informe_parcial
+            export_tablas_informe_parcial(
+                corte_fecha=getattr(args, "corte_fecha", None),
+                is_fin_de_mes=bool(getattr(args, "fin_de_mes", False)),
+            )
         elif args.command == "load-historial":
             only_before = None
             if args.before:

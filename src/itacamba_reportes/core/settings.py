@@ -34,6 +34,7 @@ SEPARATED_ROUTE_KEYS: tuple[str, ...] = (
 
 _SYNCED_ENV_KEYS: tuple[str, ...] = (
     *SEPARATED_ROUTE_KEYS,
+    "PATH_OUT_TABLAS_INFORME",
     "PATH_INSUMOS_FIJOS",
     "PATH_INSUMOS_DINAMICOS",
     "PATH_REPORTES_SALIDA",
@@ -70,6 +71,8 @@ _SYNCED_ENV_KEYS: tuple[str, ...] = (
     "DIAS_GRACIA_CIERRE",
     "SCHEMA_AUTO_MIGRATE",
     "PROYECCION_MES",
+    "VENTAS_EXCEL_ANIOS_ATRAS",
+    "EXPORT_HISTORIAL_AUTOMATICO",
 )
 
 
@@ -99,6 +102,20 @@ def _resolve_env_path(key: str) -> Path | None:
     return Path(value) if value else None
 
 
+def _get_optional_nonneg_int(name: str, default: int | None) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    cleaned = str(raw).strip().lower()
+    if cleaned in {"all", "todos", "full", "none", "-1"}:
+        return None
+    try:
+        val = int(cleaned)
+    except Exception as exc:
+        raise ValueError(f"Valor invalido para variable de entorno '{name}': {raw}") from exc
+    return None if val < 0 else val
+
+
 class EnvConfig:
     PROJECT_ROOT: Path = _PROJECT_ROOT
 
@@ -111,6 +128,7 @@ class EnvConfig:
     HISTORIAL_VENTAS_PATH: Path | None = _resolve_env_path("PATH_HISTORIAL_VENTAS")
     OUT_VENTAS_PATH: Path | None = _resolve_env_path("PATH_OUT_VENTAS")
     OUT_DESPACHO_MES_PATH: Path | None = _resolve_env_path("PATH_OUT_DESPACHO_MES")
+    OUT_TABLAS_INFORME_PATH: Path | None = _resolve_env_path("PATH_OUT_TABLAS_INFORME")
 
     # Respaldo opcional si un entorno aun usa las 3 carpetas generales en .env
     DATA_PATH: Path | None = None
@@ -148,10 +166,12 @@ class EnvConfig:
     MAIL_COPIA_GENERAL: str | None = _get_env("MAIL_COPIA_GENERAL")
     MAIL_ALERT_ON_ERROR: bool = _get_bool("MAIL_ALERT_ON_ERROR", default="yes")
 
-    # Control operativo y validaciones de cierre / esquema / proyeccion
+    # Control operativo y validaciones de cierre / esquema / proyeccion / exportacion
     DIAS_GRACIA_CIERRE: int = max(0, int(_get_env("DIAS_GRACIA_CIERRE", default=0, cast=int) or 0))
     SCHEMA_AUTO_MIGRATE: bool = _get_bool("SCHEMA_AUTO_MIGRATE", default="false")
     PROYECCION_MES: str | None = _get_env("PROYECCION_MES")
+    VENTAS_EXCEL_ANIOS_ATRAS: int | None = _get_optional_nonneg_int("VENTAS_EXCEL_ANIOS_ATRAS", default=1)
+    EXPORT_HISTORIAL_AUTOMATICO: bool = _get_bool("EXPORT_HISTORIAL_AUTOMATICO", default="false")
 
     @classmethod
     def _require_path_with_fallback(
@@ -239,6 +259,19 @@ class EnvConfig:
         return cls._split_target_dir_and_name(cfg, "DESPACHO_MES.xlsx")
 
     @classmethod
+    def require_out_tablas_informe_target(cls) -> tuple[Path, str]:
+        if cls.OUT_TABLAS_INFORME_PATH is not None:
+            return cls._split_target_dir_and_name(cls.OUT_TABLAS_INFORME_PATH, "TABLAS_INFORME_BOT.xlsx")
+        if cls.OUT_DESPACHO_MES_PATH is not None:
+            base_dir, _ = cls._split_target_dir_and_name(cls.OUT_DESPACHO_MES_PATH, "DESPACHO_MES.xlsx")
+            return base_dir, "TABLAS_INFORME_BOT.xlsx"
+        if cls.OUT_VENTAS_PATH is not None:
+            base_dir, _ = cls._split_target_dir_and_name(cls.OUT_VENTAS_PATH, "VENTAS.xlsx")
+            return base_dir, "TABLAS_INFORME_BOT.xlsx"
+        cfg = cls.require_reports_output_path()
+        return cls._split_target_dir_and_name(cfg, "TABLAS_INFORME_BOT.xlsx")
+
+    @classmethod
     def require_fixed_inputs_path(cls) -> Path:
         if cls.FIXED_INPUTS_PATH is None:
             raise ValueError("La variable PATH_INSUMOS_FIJOS no está definida en el archivo .env.")
@@ -279,6 +312,7 @@ class EnvConfig:
         cls.HISTORIAL_VENTAS_PATH = _resolve_env_path("PATH_HISTORIAL_VENTAS")
         cls.OUT_VENTAS_PATH = _resolve_env_path("PATH_OUT_VENTAS")
         cls.OUT_DESPACHO_MES_PATH = _resolve_env_path("PATH_OUT_DESPACHO_MES")
+        cls.OUT_TABLAS_INFORME_PATH = _resolve_env_path("PATH_OUT_TABLAS_INFORME")
         cls.DATA_PATH = None
         cls.FIXED_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_FIJOS")
         cls.DYNAMIC_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_DINAMICOS")
@@ -311,3 +345,5 @@ class EnvConfig:
         cls.DIAS_GRACIA_CIERRE = max(0, int(_get_env("DIAS_GRACIA_CIERRE", default=0, cast=int) or 0))
         cls.SCHEMA_AUTO_MIGRATE = _get_bool("SCHEMA_AUTO_MIGRATE", default="false")
         cls.PROYECCION_MES = _get_env("PROYECCION_MES")
+        cls.VENTAS_EXCEL_ANIOS_ATRAS = _get_optional_nonneg_int("VENTAS_EXCEL_ANIOS_ATRAS", default=1)
+        cls.EXPORT_HISTORIAL_AUTOMATICO = _get_bool("EXPORT_HISTORIAL_AUTOMATICO", default="false")

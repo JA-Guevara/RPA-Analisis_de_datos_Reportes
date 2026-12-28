@@ -83,6 +83,7 @@ class ExcelReportExporter:
         control_info: dict | None = None,
         include_control_sheet: bool = False,
         timestamped: bool = False,
+        sheet_name: str = "Data",
     ) -> Path:
         t0 = perf_counter()
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -98,7 +99,14 @@ class ExcelReportExporter:
 
         _atomic_write_target(
             target,
-            lambda dest, eng: self._write(clean_df, dest, control_info, include_control_sheet=include_control_sheet, engine=eng),
+            lambda dest, eng: self._write(
+                clean_df,
+                dest,
+                control_info,
+                include_control_sheet=include_control_sheet,
+                engine=eng,
+                sheet_name=sheet_name,
+            ),
         )
 
         logger.info("Export Excel exitoso: %s (%d filas, %d columnas, %.2fs)", target.name, len(clean_df), len(clean_df.columns), perf_counter() - t0)
@@ -154,12 +162,13 @@ class ExcelReportExporter:
         control_info: dict | None,
         include_control_sheet: bool,
         engine: str,
+        sheet_name: str = "Data",
     ) -> None:
         if len(df) > EXCEL_MAX_DATA_ROWS:
             raise ValueError(f"El reporte supera el límite de Excel ({len(df)} filas > {EXCEL_MAX_DATA_ROWS}).")
-        _warn_if_near_excel_limit("Data", len(df))
+        _warn_if_near_excel_limit(sheet_name, len(df))
         with pd.ExcelWriter(target, engine=engine, engine_kwargs=_excel_writer_kwargs(engine)) as writer:
-            df.to_excel(writer, index=False, sheet_name="Data")
+            df.to_excel(writer, index=False, sheet_name=sheet_name)
             if include_control_sheet and control_info:
                 ctrl_df = pd.DataFrame(
                     [{"Metrica": k, "Valor": str(v)} for k, v in control_info.items()]

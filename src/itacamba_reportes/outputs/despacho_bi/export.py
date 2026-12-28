@@ -19,6 +19,7 @@ def get_despacho_bi_dataframe(
     anio: int | None = None,
     mes: int | None = None,
     from_history: bool = False,
+    years_back: int | None = None,
 ) -> pd.DataFrame:
     active_eng = engine if isinstance(engine, Engine) else get_engine()
     where_sql, params = resolve_export_period_clause(
@@ -26,6 +27,7 @@ def get_despacho_bi_dataframe(
         anio=anio,
         mes=mes,
         include_all_history=from_history,
+        years_back=years_back,
         eng=active_eng,
     )
 
@@ -65,9 +67,14 @@ def get_despacho_bi_dataframe(
             df.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
 
     mapped = map_export_columns(df, DESPACHO_BI_MAPPING)
+    scope_label = (
+        "histórico completo"
+        if from_history
+        else (f"ventana {years_back} año(s) atrás" if years_back is not None else "mes en curso")
+    )
     logger.info(
         "DESPACHO BI (%s) generado para exportación con %d filas x %d columnas (esperadas: %d)",
-        "histórico" if from_history else "mes en curso",
+        scope_label,
         len(mapped),
         len(mapped.columns),
         len(DESPACHO_BI_MAPPING),

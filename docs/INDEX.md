@@ -12,11 +12,12 @@ Bot que reemplaza el proceso manual del `basepanel.xlsm`: lee los Excel que se d
 | QUERY*.xlsx (SAP ZVCSD381) | `query/` | `stg_query`, `int_query` | despacho_bi, despacho_mes |
 | PROYECCION-SEMANAL.xlsx (área) | `proyeccion/` | `stg_proyeccion` | despacho_mes |
 
-| Reporte que sale | Módulo | Combina | Tabla | Excel exportado |
+| Reporte que sale | Módulo | Combina | Tabla / Vista BI | Excel exportado |
 |---|---|---|---|---|
-| VENTAS BI | `ventas_bi/` | `int_gd20` + histórico | `int_ventas_bi` | `VENTAS.xlsx` (hoja `VENTAS BI`) y `HISTORIAL VENTAS.xlsx` (cierre) |
-| DESPACHO BI | `despacho_bi/` | `int_query` + referencias + cartera + histórico | `int_despacho_bi` | `VENTAS.xlsx` (hoja `DESPACHOS BI`) y `HISTORIAL VENTAS.xlsx` (cierre) |
-| DESPACHO MES | `despacho_mes/` | `int_query` + `stg_proyeccion` + referencias + cartera | `int_despacho_mes` | `DESPACHO_MES.xlsx` |
+| VENTAS BI | `ventas_bi/` | `int_gd20` + histórico | `int_ventas_bi` / `dbo.vw_ventas_bi` (74 cols) | `VENTAS.xlsx` (hoja `VENTAS`, ventana móvil `VENTAS_EXCEL_ANIOS_ATRAS=1`) |
+| DESPACHO BI | `despacho_bi/` | `int_query` + referencias + cartera + histórico | `int_despacho_bi` / `dbo.vw_despacho_bi` (79 cols) | `VENTAS.xlsx` (hoja `DESPACHOS`, ventana móvil `VENTAS_EXCEL_ANIOS_ATRAS=1`) |
+| DESPACHO MES | `despacho_mes/` | `int_query` + `stg_proyeccion` + referencias + cartera | `int_despacho_mes` / `dbo.vw_despacho_mes` (20 cols) | `DESPACHO_MES.xlsx` (hoja `DESPACHO_MES`) |
+| TABLAS DE INFORME (parcial) | `despacho_mes/` | `int_despacho_mes` + `int_ventas_bi` (meses `CLOSED`) | `dbo.vw_despacho_mes2`, `dbo.vw_rf_inicial`, `dbo.vw_rf_proyeccion_cemento`, `dbo.vw_precio_cerrado` | `TABLAS_INFORME_BOT.xlsx` (`DESPACHO_MES2`, `RF INICIAL`, `RF PROYECCION` cemento, `PRECIO` cerrado) |
 
 ## Proceso
 
@@ -108,9 +109,11 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 | `python main.py run-despacho-mes` | Resumen mensual Real + Proyección y exportación de `DESPACHO_MES.xlsx` |
 | `python main.py run-all [--fin-de-mes] [--con-sap]` | Ejecución integral secuencial con bloqueo exclusivo (`sp_getapplock` + lock local) |
 | `python main.py download-sap -t <tx> ...` | Descarga parametrizada de reportes desde SAP GUI (RPA) |
-| `python main.py init-db` | Aplica las migraciones Alembic pendientes (`alembic upgrade head`). Los demás comandos verifican la revisión y fallan sin DDL automático si la BD está desactualizada (`SCHEMA_AUTO_MIGRATE=false`) |
+| `python main.py init-db` | Aplica las migraciones Alembic pendientes y sincroniza las 7 vistas SQL BI (`dbo.vw_*`). Los demás comandos verifican la revisión y fallan sin DDL automático si la BD está desactualizada (`SCHEMA_AUTO_MIGRATE=false`) |
+| `python main.py sync-views` | Crea o actualiza en BD las 7 vistas SQL oficiales para Power BI y `Tablas de informe` sin tocar datos |
+| `python main.py export-tablas-informe` | Exporta `TABLAS_INFORME_BOT.xlsx` (`DESPACHO_MES2`, `RF INICIAL`, `RF PROYECCION` cemento y `PRECIO` cerrado) |
 | `python main.py clean-db [--drop] [--allow-closed]` | Vacía o elimina tablas (bloqueado si existen meses `CLOSED` salvo `--allow-closed`) |
-| `python main.py reset-db [--allow-closed]` | Recreación limpia de esquema desde `0001_baseline` (bloqueado si existen meses `CLOSED` salvo `--allow-closed`) |
+| `python main.py reset-db [--allow-closed]` | Recreación limpia de esquema + vistas BI desde `0001_baseline` (bloqueado si existen meses `CLOSED` salvo `--allow-closed`) |
 
 ## Convenciones
 
@@ -157,6 +160,7 @@ Dentro de cada slice de entrada u objetivo (`inputs/` y `outputs/`):
 
 ## Historial de cambios
 
+- **Integración directa Power BI + ventana móvil Excel (`28-12-2026`)**: normalización `GENERIC -> EXPORTACION` llevada a SQL (`gd20/transform.sql` y `load-historial`), 7 vistas SQL oficiales (`dbo.vw_ventas_bi`, `dbo.vw_despacho_bi`, `dbo.vw_despacho_mes`, `dbo.vw_despacho_mes2`, `dbo.vw_rf_inicial`, `dbo.vw_rf_proyeccion_cemento`, `dbo.vw_precio_cerrado`), script DBA `scripts/sql/setup_powerbi_readonly.sql`, `VENTAS.xlsx` de control con ventana móvil configurable (`VENTAS_EXCEL_ANIOS_ATRAS=1`, hojas `VENTAS` 74 cols y `DESPACHOS` 79 cols), retiro del export automático redundante de `HISTORIAL VENTAS.xlsx`, hoja `DESPACHO_MES` en `DESPACHO_MES.xlsx` y exportación parcial `TABLAS_INFORME_BOT.xlsx`.
 - **Alineación histórica y actual (`04-12-2026`)**: la tabla `int_ref_*` ingiere las 13 hojas reales de `REFERENCIAS.xlsx`; `ensure_schema_current()` solo valida sin DDL automático por defecto (`init-db` / `reset-db`), `run_elt_cycle` usa `sp_getapplock` + bloqueo local, `clean-db`/`reset-db` protegen períodos `CLOSED`, y `period_control` soporta `DIAS_GRACIA_CIERRE`.
 
 | Fecha | Cambio | Motivo |

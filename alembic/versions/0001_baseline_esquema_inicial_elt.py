@@ -132,6 +132,8 @@ def upgrade() -> None:
     sa.Column('centro_distribucion', sa.String(length=150), nullable=True),
     sa.Column('producto', sa.String(length=200), nullable=True),
     sa.Column('incoterms', sa.String(length=20), nullable=True),
+    sa.Column('anio', sa.Integer(), nullable=True),
+    sa.Column('mes', sa.Integer(), nullable=True),
     sa.Column('dia', sa.Integer(), nullable=True),
     sa.Column('codigo_cliente', sa.BigInteger(), nullable=True),
     sa.Column('despacho_t', sa.Numeric(precision=18, scale=4), nullable=True),
@@ -690,9 +692,15 @@ def upgrade() -> None:
     )
     op.create_index('ix_etl_daily_control_fecha_corte', 'etl_daily_control', ['fecha_corte'], unique=True)
     op.create_index('ix_etl_daily_control_anio_mes', 'etl_daily_control', ['anio', 'mes'], unique=False)
+    if hasattr(op, 'execute') and hasattr(op, 'get_context'):
+        from itacamba_reportes.core.db.views import create_all_bi_views
+        create_all_bi_views(op, dialect_name=op.get_context().dialect.name)
 
 
 def downgrade() -> None:
+    if hasattr(op, 'execute') and hasattr(op, 'get_context'):
+        from itacamba_reportes.core.db.views import drop_all_bi_views
+        drop_all_bi_views(op, dialect_name=op.get_context().dialect.name)
     op.drop_index('ix_etl_daily_control_anio_mes', table_name='etl_daily_control')
     op.drop_index('ix_etl_daily_control_fecha_corte', table_name='etl_daily_control')
     op.drop_table('etl_daily_control')

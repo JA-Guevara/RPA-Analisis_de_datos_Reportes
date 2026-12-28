@@ -41,17 +41,35 @@ def export_ventas_mensual(
     mes: int | None = None,
     target_dir: Path | None = None,
     file_name: str | None = None,
+    years_back: int | None = None,
 ) -> Path:
-    logger.info("Exportando VENTAS mensual (hojas VENTAS BI y DESPACHOS BI del mes en curso)...")
+    use_window = (anio is None and mes is None) or years_back is not None
+    eff_years_back = EnvConfig.VENTAS_EXCEL_ANIOS_ATRAS if (years_back is None and use_window) else years_back
+    scope_desc = (
+        f"ventana móvil {eff_years_back} año(s) atrás"
+        if use_window and eff_years_back is not None
+        else ("histórico completo" if use_window else f"período {anio}-{mes}")
+    )
+    logger.info("Exportando VENTAS.xlsx de control (%s; hojas VENTAS y DESPACHOS)...", scope_desc)
     if df_ventas is None:
-        df_ventas = get_ventas_bi_dataframe(anio=anio, mes=mes, from_history=False)
+        df_ventas = get_ventas_bi_dataframe(
+            anio=anio,
+            mes=mes,
+            from_history=(use_window and eff_years_back is None),
+            years_back=eff_years_back if use_window else None,
+        )
     else:
-        logger.info("Reutilizando DataFrame de VENTAS BI mensual en memoria")
+        logger.info("Reutilizando DataFrame de VENTAS en memoria")
 
     if df_despachos is None:
-        df_despachos = get_despacho_bi_dataframe(anio=anio, mes=mes, from_history=False)
+        df_despachos = get_despacho_bi_dataframe(
+            anio=anio,
+            mes=mes,
+            from_history=(use_window and eff_years_back is None),
+            years_back=eff_years_back if use_window else None,
+        )
     else:
-        logger.info("Reutilizando DataFrame de DESPACHOS BI mensual en memoria")
+        logger.info("Reutilizando DataFrame de DESPACHOS en memoria")
 
     if target_dir is not None:
         out_dir = Path(target_dir)
@@ -64,8 +82,8 @@ def export_ventas_mensual(
     exporter = ExcelReportExporter(out_dir)
     return exporter.export_multi_sheet(
         sheets={
-            "VENTAS BI": df_ventas,
-            "DESPACHOS BI": df_despachos,
+            "VENTAS": df_ventas,
+            "DESPACHOS": df_despachos,
         },
         file_name=out_name,
         timestamped=False,
@@ -253,6 +271,17 @@ def load_historial_ventas_excel(
         raw_v = read_excel_sheet(target, sheet=sales_sheet, header_row=0).dropna(how="all")
         mapped_v = map_import_columns(raw_v, VENTAS_BI_MAPPING, allowed_fields=sales_fields)
         df_sales_ready = _coerce_dataframe_to_model(mapped_v, SalesBiIntModel)
+        for geo_col in ("dpto", "region_m", "dpto_pagador"):
+            if geo_col in df_sales_ready.columns:
+                mask_gen = df_sales_ready[geo_col].astype("string").str.strip().str.upper() == "GENERIC"
+                if mask_gen.any():
+                    df_sales_ready.loc[mask_gen, geo_col] = "EXPORTACION"
+        if "tipo_venta" in df_sales_ready.columns:
+            mask_ag = df_sales_ready["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
+            if mask_ag.any():
+                df_sales_ready.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
+        if "bonificaciones" in df_sales_ready.columns:
+            df_sales_ready["bonificaciones"] = pd.to_numeric(df_sales_ready["bonificaciones"], errors="coerce").fillna(0)
 
     df_disp_ready = pd.DataFrame()
     if disp_sheet:
@@ -260,6 +289,10 @@ def load_historial_ventas_excel(
         ext_disp_map = {**DESPACHO_BI_MAPPING, "nombre_cliente": "NOMBRE CLIENTE"}
         mapped_d = map_import_columns(raw_d, ext_disp_map, allowed_fields=disp_fields)
         df_disp_ready = _coerce_dataframe_to_model(mapped_d, DispatchBiIntModel)
+        if "tipo_venta" in df_disp_ready.columns:
+            mask_ag_d = df_disp_ready["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
+            if mask_ag_d.any():
+                df_disp_ready.loc[mask_ag_d, "tipo_venta"] = "VENTA INDIRECTA"
 
     eng = get_engine()
     all_periods: set[tuple[int, int]] = set()

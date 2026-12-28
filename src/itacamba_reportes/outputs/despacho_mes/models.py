@@ -28,6 +28,8 @@ class DispatchMonthIntModel(Base, TimestampsMixin):
     centro_distribucion = Column(String(150))
     producto = Column(String(200))
     incoterms = Column(String(20))
+    anio = Column(Integer)
+    mes = Column(Integer)
     dia = Column(Integer)
     codigo_cliente = Column(BigInteger)
 

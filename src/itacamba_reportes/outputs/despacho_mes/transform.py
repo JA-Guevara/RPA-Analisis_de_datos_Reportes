@@ -65,7 +65,11 @@ def transform_despacho_mes(
         sql_script = sql_script.replace("/* DIA_CORTE */", str(resolved_dia))
         sql_params = {}
     else:
-        sql_params = {"dia_corte": int(resolved_dia)}
+        sql_params = {
+            "dia_corte": int(resolved_dia),
+            "anio_corte": int(eff_period[0]),
+            "mes_corte": int(eff_period[1]),
+        }
 
     with engine.begin() as conn:
         execute_sql_script(conn, sql_script, sql_params)

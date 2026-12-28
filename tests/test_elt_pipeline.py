@@ -408,6 +408,13 @@ class TestEltPipeline(unittest.TestCase):
         self.assertIn("CREATE TABLE etl_period_control", res.stdout)
         self.assertIn("CREATE TABLE etl_daily_control", res.stdout)
         self.assertIn("CREATE TABLE pipeline_executions", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_ventas_bi]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_bi]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes2]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_rf_inicial]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_rf_proyeccion_cemento]", res.stdout)
+        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_precio_cerrado]", res.stdout)
         self.assertIn("ix_int_despacho_bi_fecha_salida", res.stdout)
         self.assertIn("ix_int_query_anio_mes", res.stdout)
         self.assertIn("ix_int_gd20_anio_mes", res.stdout)
@@ -773,30 +780,39 @@ class TestEltPipeline(unittest.TestCase):
         from unittest.mock import patch
         from itacamba_reportes.cli import export_all_reports_parallel
         from itacamba_reportes.core.audit.period_control import reset_pending_historial_export
+        from itacamba_reportes.core.settings import EnvConfig
 
         df_v = pd.DataFrame({"Nº documento": [1]})
         df_d = pd.DataFrame({"Documento venta": [2]})
 
         reset_pending_historial_export()
-        with patch("itacamba_reportes.outputs.ventas_bi.export.get_ventas_bi_dataframe", return_value=df_v) as mock_v, \
+        with patch.object(EnvConfig, "VENTAS_EXCEL_ANIOS_ATRAS", 1), \
+             patch.object(EnvConfig, "EXPORT_HISTORIAL_AUTOMATICO", False), \
+             patch("itacamba_reportes.outputs.ventas_bi.export.get_ventas_bi_dataframe", return_value=df_v) as mock_v, \
              patch("itacamba_reportes.outputs.despacho_bi.export.get_despacho_bi_dataframe", return_value=df_d) as mock_d, \
              patch("itacamba_reportes.outputs.despacho_mes.export.export_despacho_mes", return_value=Path("DESPACHO_MES.xlsx")) as mock_m, \
+             patch("itacamba_reportes.outputs.despacho_mes.export.export_tablas_informe_parcial", return_value=Path("TABLAS_INFORME_BOT.xlsx")) as mock_ti, \
              patch("itacamba_reportes.cli.export_ventas_mensual", return_value=Path("VENTAS.xlsx")) as mock_vm, \
              patch("itacamba_reportes.cli.export_historial_ventas", return_value=Path("HISTORIAL VENTAS.xlsx")) as mock_h, \
              patch("itacamba_reportes.cli.close_month_and_export_historial") as mock_close, \
              patch("itacamba_reportes.cli.record_daily_snapshot"):
             export_all_reports_parallel()
 
-            mock_v.assert_called_once_with(from_history=False)
-            mock_d.assert_called_once_with(from_history=False)
+            mock_v.assert_called_once_with(from_history=False, years_back=1)
+            mock_d.assert_called_once_with(from_history=False, years_back=1)
             mock_m.assert_called_once_with()
-            mock_vm.assert_called_once_with(df_ventas=df_v, df_despachos=df_d)
+            mock_ti.assert_called_once_with()
+            mock_vm.assert_called_once_with(df_ventas=df_v, df_despachos=df_d, years_back=1)
             mock_close.assert_not_called()
             mock_h.assert_not_called()
 
-            # Con is_fin_de_mes=True consolida y actualiza HISTORIAL VENTAS.xlsx
+            # Con is_fin_de_mes=True sella el período en BD; sin EXPORT_HISTORIAL_AUTOMATICO no reescribe HISTORIAL VENTAS.xlsx
             export_all_reports_parallel(is_fin_de_mes=True)
             mock_close.assert_called_once_with(export_excel=False)
+            mock_h.assert_not_called()
+
+            # Con force_historial=True sí genera HISTORIAL VENTAS.xlsx bajo demanda
+            export_all_reports_parallel(force_historial=True)
             mock_h.assert_called_once_with(from_history=True)
 
     def test_bridge_steps_include_proyeccion_despacho_bi_and_mes(self):
@@ -2056,9 +2072,14 @@ class TestEltPipeline(unittest.TestCase):
                     self.assertEqual(sorted(f.name for f in rep_dir.iterdir()), ["DESPACHO_MES.xlsx", "VENTAS.xlsx"])
                     wb = openpyxl.load_workbook(p_v)
                     try:
-                        self.assertEqual(wb.sheetnames, ["VENTAS BI", "DESPACHOS BI"])
+                        self.assertEqual(wb.sheetnames, ["VENTAS", "DESPACHOS"])
                     finally:
                         wb.close()
+                    wb_m = openpyxl.load_workbook(p_m)
+                    try:
+                        self.assertEqual(wb_m.sheetnames, ["DESPACHO_MES"])
+                    finally:
+                        wb_m.close()
         finally:
             conn_mod.set_engine(orig_eng)
 
@@ -2717,9 +2738,10 @@ class TestEltPipeline(unittest.TestCase):
                     self.assertTrue(dmes_xlsx.exists())
                     wb_v = openpyxl.load_workbook(ventas_xlsx)
                     try:
-                        self.assertEqual(wb_v.sheetnames, ["VENTAS BI", "DESPACHOS BI"])
-                        self.assertEqual(wb_v["VENTAS BI"].max_row, 2)
-                        self.assertEqual(wb_v["DESPACHOS BI"].max_row, 2)
+                        self.assertEqual(wb_v.sheetnames, ["VENTAS", "DESPACHOS"])
+                        # Ventana móvil (1 año atrás) incluye oct + nov 2026 = 2 filas + encabezado = 3
+                        self.assertEqual(wb_v["VENTAS"].max_row, 3)
+                        self.assertEqual(wb_v["DESPACHOS"].max_row, 3)
                     finally:
                         wb_v.close()
 
@@ -2759,18 +2781,15 @@ class TestEltPipeline(unittest.TestCase):
                             [(2026, 10, "CLOSED", 0), (2026, 11, "CLOSED", 0), (2026, 12, "OPEN", 1)],
                         )
 
-                    # VENTAS.xlsx mensual solo lleva diciembre; HISTORIAL lleva todo el acumulado (oct+nov+dic)
+                    # VENTAS.xlsx lleva la ventana móvil (oct+nov+dic 2026 = 3 filas + header); HISTORIAL no se reescribe automáticamente
                     wb_v2 = openpyxl.load_workbook(ventas_xlsx)
-                    wb_h = openpyxl.load_workbook(hist_xlsx)
                     try:
-                        self.assertEqual(wb_v2["VENTAS BI"].max_row, 2)
-                        self.assertEqual(wb_v2["DESPACHOS BI"].max_row, 2)
-                        self.assertEqual(wb_h.sheetnames, ["VENTAS", "DESPACHOS"])
-                        self.assertEqual(wb_h["VENTAS"].max_row, 4)
-                        self.assertEqual(wb_h["DESPACHOS"].max_row, 4)
+                        self.assertEqual(wb_v2.sheetnames, ["VENTAS", "DESPACHOS"])
+                        self.assertEqual(wb_v2["VENTAS"].max_row, 4)
+                        self.assertEqual(wb_v2["DESPACHOS"].max_row, 4)
                     finally:
                         wb_v2.close()
-                        wb_h.close()
+                    self.assertEqual(hist_mtime_before, hist_xlsx.stat().st_mtime_ns)
 
                     # 5. Candado CLOSED: intentar reprocesar noviembre cerrado debe fallar sin alterar datos
                     with mem_eng.begin() as conn:
@@ -3543,8 +3562,9 @@ class TestEltPipeline(unittest.TestCase):
                 df_d = dbi_exp.get_despacho_bi_dataframe(from_history=True)
 
             self.assertEqual(df_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
-            self.assertEqual(float(df_v["BONIFICACIONES"].iloc[0]), 0.0)
+            self.assertEqual(float(df_v["Bonificaciones"].iloc[0]), 0.0)
             self.assertEqual(df_v["DPTO"].iloc[0], "EXPORTACION")
+            self.assertEqual(len(df_v.columns), 74)
             self.assertEqual(df_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
 
             with self.assertLogs("itacamba_reportes.core.io.exporter", level="WARNING") as cap_exp:
@@ -3677,6 +3697,177 @@ class TestEltPipeline(unittest.TestCase):
             executed_sqls = " ".join(str(c.args[0]) for c in mock_conn_ok.execute.call_args_list)
             self.assertIn("sp_getapplock", executed_sqls)
             self.assertIn("sp_releaseapplock", executed_sqls)
+        finally:
+            conn_mod.set_engine(orig_eng)
+
+    def test_bi_sql_views_rolling_window_and_tablas_informe(self):
+        import openpyxl
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.pool import StaticPool
+        import itacamba_reportes.core.db.connection as conn_mod
+        import itacamba_reportes.outputs.despacho_bi.export as dbi_exp
+        import itacamba_reportes.outputs.despacho_mes.export as dmes_exp
+        import itacamba_reportes.outputs.ventas_bi.export as vbi_exp
+        from itacamba_reportes.cli import main
+        from itacamba_reportes.core.db.base import Base
+        from itacamba_reportes.core.db.schema import sync_bi_views
+        from itacamba_reportes.core.db.views import BI_VIEW_NAMES
+        from itacamba_reportes.core.io.column_mappings import (
+            DESPACHO_BI_MAPPING,
+            DESPACHO_MES_MAPPING,
+            VENTAS_BI_EXPORT_MAPPING,
+        )
+        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.outputs.historial_ventas.export import (
+            export_ventas_mensual,
+            load_historial_ventas_excel,
+        )
+
+        mem_eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(mem_eng)
+        orig_eng = conn_mod._engine
+        conn_mod.set_engine(mem_eng)
+        try:
+            # 1. Crear las 7 vistas BI en SQLite y verificar que existan todas
+            created = sync_bi_views(mem_eng)
+            self.assertEqual(tuple(created), BI_VIEW_NAMES)
+
+            # 2. Poblar 3 años (2024, 2025, 2026) con valores crudos GENERIC / AGENCIA / NULL
+            with mem_eng.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO etl_period_control "
+                    "(anio, mes, status, is_active_month, ventas_rows, ventas_ton, ventas_ingreso, despacho_rows, despacho_ton, despacho_traslados_ton) "
+                    "VALUES "
+                    "(2024, 12, 'CLOSED', 0, 1, 100, 50000, 1, 100, 0), "
+                    "(2025, 11, 'CLOSED', 0, 1, 150, 75000, 1, 150, 0), "
+                    "(2026, 12, 'OPEN',   1, 1, 200, 100000, 1, 200, 0)"
+                ))
+                conn.execute(text(
+                    "INSERT INTO int_ventas_bi "
+                    "(ejercicio, anio, mes, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, bonificaciones) "
+                    "VALUES "
+                    "(2024, 2024, 12, 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', NULL), "
+                    "(2025, 2025, 11, 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 0.0), "
+                    "(2026, 2026, 12, 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 5.0)"
+                ))
+                conn.execute(text(
+                    "INSERT INTO int_despacho_bi "
+                    "(anio, mes, dia, nro_pedido, despacho_t, traslados_t, tipo_venta) "
+                    "VALUES "
+                    "(2024, 12, 10, 501, 100.0, 0.0, 'AGENCIA'), "
+                    "(2025, 11, 10, 502, 150.0, 0.0, 'VENTA DIRECTA'), "
+                    "(2026, 12, 10, 503, 200.0, 0.0, 'VENTA DIRECTA')"
+                ))
+                conn.execute(text(
+                    "INSERT INTO int_despacho_mes "
+                    "(gerencia, equipo, departamento, localidad, centro_distribucion, producto, incoterms, anio, mes, dia, codigo_cliente, rf, despacho_t, rf_ajustado_im, proyeccion, nombre_cliente, vendedor, tipo_venta, canal, semana2) "
+                    "VALUES "
+                    "('GERENCIA SCZ', 'EQ1', 'SANTA CRUZ', 'ABAPO', 'PLANTA', 'CEMENTO IM-40', 'CIF', 2026, 12, 5, 5219361, 12.5, 10.0, 12.5, 10.0, 'CLI1', 'VEND1', 'AGENCIA ITACAMBA', 'REVENTA', 'SEM 1'), "
+                    "('GERENCIA SCZ', 'EQ1', 'SANTA CRUZ', 'ABAPO', 'PLANTA', 'CEMENTO IM-40', 'CIF', 2026, 12, 6, 5219361, 0.0, 0.0, 0.0, 0.0, 'CLI1', 'VEND1', 'VENTA DIRECTA', 'REVENTA', 'SEM 1')"
+                ))
+
+            # 3. Validar las 7 vistas SQL en columnas, orden, filtros y normalizacion
+            with mem_eng.connect() as conn:
+                df_vw_v = pd.read_sql(text("SELECT * FROM [vw_ventas_bi] ORDER BY [AÑO]"), conn)
+                df_vw_d = pd.read_sql(text("SELECT * FROM [vw_despacho_bi] ORDER BY [Año]"), conn)
+                df_vw_dm = pd.read_sql(text("SELECT * FROM [vw_despacho_mes] ORDER BY [Día]"), conn)
+                df_vw_dm2 = pd.read_sql(text("SELECT * FROM [vw_despacho_mes2]"), conn)
+                df_vw_rfi = pd.read_sql(text("SELECT * FROM [vw_rf_inicial]"), conn)
+                df_vw_rfp = pd.read_sql(text("SELECT * FROM [vw_rf_proyeccion_cemento]"), conn)
+                df_vw_pre = pd.read_sql(text("SELECT * FROM [vw_precio_cerrado] ORDER BY [AÑO], [MES]"), conn)
+
+            # vw_ventas_bi: 74 cols exactas + todo el historico (3 años) + normalizacion SQL
+            self.assertEqual(list(df_vw_v.columns), list(VENTAS_BI_EXPORT_MAPPING.values()))
+            self.assertEqual(len(df_vw_v), 3)
+            self.assertEqual(df_vw_v["DPTO"].iloc[0], "EXPORTACION")
+            self.assertEqual(df_vw_v["REGION M"].iloc[0], "EXPORTACION")
+            self.assertEqual(df_vw_v["DPTO PAGADOR"].iloc[0], "EXPORTACION")
+            self.assertEqual(df_vw_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
+            self.assertEqual(float(df_vw_v["Bonificaciones"].iloc[0]), 0.0)
+
+            # vw_despacho_bi: 79 cols exactas + todo el historico (3 años)
+            self.assertEqual(list(df_vw_d.columns), list(DESPACHO_BI_MAPPING.values()))
+            self.assertEqual(len(df_vw_d), 3)
+            self.assertEqual(df_vw_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
+
+            # vw_despacho_mes, vw_despacho_mes2, vw_rf_inicial, vw_rf_proyeccion_cemento
+            self.assertEqual(list(df_vw_dm.columns), list(DESPACHO_MES_MAPPING.values()))
+            self.assertEqual(len(df_vw_dm), 2)
+            self.assertEqual(str(df_vw_dm["Fecha"].iloc[0]), "2026-12-05")
+            self.assertEqual(df_vw_dm["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
+            self.assertEqual(len(df_vw_dm2), 1)
+            self.assertEqual(len(df_vw_rfi), 1)
+            self.assertEqual(len(df_vw_rfp), 1)
+            self.assertIn("PROYECCIÓN CIERRE ", df_vw_rfp.columns)
+            self.assertEqual(float(df_vw_rfp["PROYECCIÓN CIERRE "].iloc[0]), 10.0)
+
+            # vw_precio_cerrado: solo meses CLOSED (2024-12 y 2025-11), excluye 2026-12 OPEN
+            self.assertEqual(len(df_vw_pre), 2)
+            self.assertEqual(list(df_vw_pre["AÑO"]), [2024, 2025])
+            self.assertEqual(df_vw_pre["DPTO"].iloc[0], "EXPORTACION")
+            self.assertEqual(str(df_vw_pre["DATE"].iloc[0]), "2024-12-01")
+
+            # 4. Ventana móvil en VENTAS.xlsx (1 año atrás -> solo 2025 y 2026; 2024 queda solo en SQL)
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                with patch.object(vbi_exp, "engine", mem_eng), \
+                     patch.object(dbi_exp, "engine", mem_eng), \
+                     patch.object(dmes_exp, "engine", mem_eng), \
+                     patch.object(EnvConfig, "VENTAS_EXCEL_ANIOS_ATRAS", 1), \
+                     patch.object(EnvConfig, "OUT_TABLAS_INFORME_PATH", out_dir / "TABLAS_INFORME_BOT.xlsx"):
+                    p_ventas = export_ventas_mensual(target_dir=out_dir)
+                    p_ti = dmes_exp.export_tablas_informe_parcial(target_dir=out_dir)
+
+                wb_v = openpyxl.load_workbook(p_ventas)
+                try:
+                    self.assertEqual(wb_v.sheetnames, ["VENTAS", "DESPACHOS"])
+                    # 2 filas (2025 y 2026) + 1 encabezado = 3; excluye 2024
+                    self.assertEqual(wb_v["VENTAS"].max_row, 3)
+                    self.assertEqual(wb_v["DESPACHOS"].max_row, 3)
+                    self.assertEqual(wb_v["VENTAS"].max_column, 74)
+                    self.assertEqual(wb_v["DESPACHOS"].max_column, 79)
+                finally:
+                    wb_v.close()
+
+                wb_ti = openpyxl.load_workbook(p_ti)
+                try:
+                    self.assertEqual(wb_ti.sheetnames, ["DESPACHO_MES2", "RF INICIAL", "RF PROYECCION", "PRECIO"])
+                    self.assertEqual(wb_ti["DESPACHO_MES2"].max_row, 2)
+                    self.assertEqual(wb_ti["RF INICIAL"].max_row, 2)
+                    self.assertEqual(wb_ti["RF PROYECCION"].max_row, 2)
+                    self.assertEqual(wb_ti["PRECIO"].max_row, 3)
+                finally:
+                    wb_ti.close()
+
+                # 5. load_historial_ventas_excel normaliza GENERIC/AGENCIA/Bonificaciones nulas directo al cargar a BD
+                hist_xlsx = out_dir / "HISTORIAL VENTAS.xlsx"
+                with pd.ExcelWriter(hist_xlsx, engine="openpyxl") as writer:
+                    pd.DataFrame([{
+                        "Ejercicio": 2023, "AÑO": 2023, "MES": 6, "Documento comercial": 77,
+                        "DPTO": "GENERIC", "REGION M": "GENERIC", "DPTO PAGADOR": "GENERIC",
+                        "TIPO DE VENTA": "AGENCIA BENI", "Bonificaciones": None,
+                    }]).to_excel(writer, sheet_name="VENTAS", index=False)
+                    pd.DataFrame([{
+                        "Año": 2023, "Mes": 6, "x": 10, "Documento venta": 88,
+                        "Tipo de venta": "AGENCIA BENI",
+                    }]).to_excel(writer, sheet_name="DESPACHOS", index=False)
+                load_historial_ventas_excel(file_path=hist_xlsx, force_closed=True)
+                with mem_eng.connect() as conn:
+                    v_2023 = conn.execute(text(
+                        "SELECT dpto, region_m, dpto_pagador, tipo_venta, bonificaciones FROM int_ventas_bi WHERE anio=2023"
+                    )).fetchone()
+                    d_2023 = conn.execute(text(
+                        "SELECT tipo_venta FROM int_despacho_bi WHERE anio=2023"
+                    )).fetchone()
+                self.assertEqual(tuple(v_2023[:4]), ("EXPORTACION", "EXPORTACION", "EXPORTACION", "VENTA INDIRECTA"))
+                self.assertEqual(float(v_2023[4]), 0.0)
+                self.assertEqual(d_2023[0], "VENTA INDIRECTA")
+
+            # 6. CLI sync-views funciona y gd20/transform.sql normaliza GENERIC en SELECT final sin tocar ingreso_bruto
+            self.assertEqual(main(["sync-views"]), 0)
+            gd_sql = (Path(__file__).resolve().parents[1] / "src" / "itacamba_reportes" / "inputs" / "gd20" / "transform.sql").read_text(encoding="utf-8")
+            self.assertIn("= 'GENERIC' THEN 'EXPORTACION'", gd_sql)
+            self.assertIn("UPPER(s1.dpto) = 'GENERIC' AND UPPER(s1.incoterms) = 'FCA'", gd_sql)
         finally:
             conn_mod.set_engine(orig_eng)
 

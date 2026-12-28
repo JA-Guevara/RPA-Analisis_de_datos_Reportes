@@ -207,9 +207,19 @@ def resolve_export_period_clause(
     anio: int | None = None,
     mes: int | None = None,
     include_all_history: bool = False,
+    years_back: int | None = None,
     eng: Engine | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    # Resuelve el filtro WHERE para leer mes en curso vs acumulado completo en tabla unica
+    # Resuelve el filtro WHERE para leer mes en curso, ventana movil anual o acumulado completo
+    if years_back is not None and not include_all_history:
+        anchor_year = int(anio) if anio is not None else None
+        if anchor_year is None:
+            target = get_active_period(eng) or get_latest_period(table_name, eng=eng)
+            anchor_year = int(target[0]) if target is not None else None
+        if anchor_year is not None:
+            min_anio = anchor_year - max(0, int(years_back))
+            return "WHERE anio >= :min_anio", {"min_anio": min_anio}
+        return "", {}
     if anio is not None and mes is not None:
         return "WHERE anio = :anio AND mes = :mes", {"anio": int(anio), "mes": int(mes)}
     if include_all_history:

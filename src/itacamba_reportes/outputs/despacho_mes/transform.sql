@@ -110,7 +110,7 @@ union_base AS (
 )
 INSERT INTO [int_despacho_mes] (
     gerencia, equipo, departamento, localidad, centro_distribucion,
-    producto, incoterms, dia, codigo_cliente,
+    producto, incoterms, anio, mes, dia, codigo_cliente,
     despacho_t, rf, rf_ajustado_im, proyeccion,
     nombre_cliente, vendedor, tipo_venta, canal, semana2
 )
@@ -122,6 +122,8 @@ SELECT
     u.centro_distribucion,
     u.producto,
     u.incoterms,
+    :anio_corte AS anio,
+    :mes_corte AS mes,
     u.dia,
     u.codigo_cliente,
     u.despacho_t,
