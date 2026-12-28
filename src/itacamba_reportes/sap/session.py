@@ -117,7 +117,7 @@ class SapSessionManager:
                 time.sleep(0.5)
         raise SapConnectionError(f"Tiempo de espera agotado ({wait_timeout}s) esperando a SAP Logon / SAPGUI")
 
-    def _find_matching_connection(self, target_ambient: str) -> Any | None:
+    def _find_matching_connection(self, target_ambient: str) -> tuple[int, Any] | None:
         conns = getattr(self._application, "Connections", None)
         count = int(getattr(conns, "Count", 0) or 0)
         if count <= 0:
@@ -128,11 +128,11 @@ class SapSessionManager:
                 conn = self._application.Children(idx)
                 desc = str(getattr(conn, "Description", "") or "").strip().lower()
                 if target_low and (desc == target_low or target_low in desc or desc in target_low):
-                    return conn
+                    return idx, conn
             except Exception:
                 continue
         if count == 1:
-            return self._application.Children(self.connection_index)
+            return self.connection_index, self._application.Children(self.connection_index)
         return None
 
     def open_connection(self, ambient: str | None = None, sync: bool = True) -> Any:
@@ -150,11 +150,17 @@ class SapSessionManager:
             sap_gui_auto = win32com.client.GetObject("SAPGUI")
             self._application = sap_gui_auto.GetScriptingEngine
 
-        matched_conn = self._find_matching_connection(target_ambient)
-        if matched_conn is None:
+        matched = self._find_matching_connection(target_ambient)
+        if matched is None:
             self._connection = self._application.OpenConnection(target_ambient, sync)
+            try:
+                conns_cnt = int(getattr(getattr(self._application, "Connections", None), "Count", 0) or 0)
+                if conns_cnt > 0:
+                    self.connection_index = conns_cnt - 1
+            except Exception:
+                pass
         else:
-            self._connection = matched_conn
+            self.connection_index, self._connection = matched
 
         time.sleep(1.0)
         self._session = self._connection.Children(self.session_index)
@@ -474,6 +480,115 @@ class SapSessionManager:
         except Exception:
             return False
 
+    def _is_info_popup(self) -> bool:
+        try:
+            active_wnd = self.session.ActiveWindow
+            if getattr(active_wnd, "Name", "") == "wnd[0]":
+                return False
+            title = str(getattr(active_wnd, "Text", "") or "").lower()
+            return any(tok in title for tok in ("informaci", "information", "mensaje", "message", "aviso"))
+        except Exception:
+            return False
+
+    def dismiss_info_modal(self, timeout: float = 2.0) -> bool:
+        deadline = time.perf_counter() + max(0.0, float(timeout))
+        dismissed = False
+        while True:
+            try:
+                active_wnd = self.session.ActiveWindow
+                wnd_name = str(getattr(active_wnd, "Name", "") or "")
+            except Exception:
+                return dismissed
+
+            if wnd_name and wnd_name != "wnd[0]" and self._is_info_popup():
+                title = str(getattr(active_wnd, "Text", "") or "Información")
+                try:
+                    if self.element_exists(f"{wnd_name}/tbar[0]/btn[0]", timeout=0.0):
+                        self.press_button(f"{wnd_name}/tbar[0]/btn[0]", timeout=1.0)
+                    else:
+                        self.send_vkey(BTN_ENTER_KEY, window_id=wnd_name)
+                    dismissed = True
+                    logger.info("Modal SAP '%s' confirmado automáticamente (✓).", title)
+                    time.sleep(0.25)
+                    continue
+                except Exception as exc:
+                    logger.debug("No se pudo confirmar modal SAP '%s': %s", title, exc)
+
+            if dismissed or time.perf_counter() >= deadline:
+                return dismissed
+            time.sleep(0.2)
+
+    def create_child_session(self, timeout: float = 10.0) -> SapSessionManager | None:
+        conn = self._connection
+        if conn is None:
+            try:
+                conn = getattr(self.session, "Parent", None)
+            except Exception:
+                conn = None
+        if conn is None:
+            return None
+
+        try:
+            before_count = int(getattr(getattr(conn, "Children", None), "Count", 0) or 0)
+            before_ids: set[str] = set()
+            for idx in range(before_count):
+                try:
+                    before_ids.add(str(getattr(conn.Children(idx), "Id", f"idx:{idx}")))
+                except Exception:
+                    pass
+            if before_count >= 6:
+                logger.warning("SAP ya tiene %d sesiones abiertas (máximo 6); usando modo secuencial.", before_count)
+                return None
+
+            logger.info("Abriendo nueva ventana/pestaña SAP en paralelo (CreateSession / Ctrl+N)...")
+            self.session.CreateSession()
+        except Exception as exc:
+            logger.warning("No se pudo abrir segunda sesión SAP (%s); continuando en modo secuencial.", exc)
+            return None
+
+        deadline = time.perf_counter() + max(1.0, float(timeout))
+        while time.perf_counter() < deadline:
+            try:
+                cur_count = int(getattr(getattr(conn, "Children", None), "Count", 0) or 0)
+                if cur_count > before_count:
+                    chosen_idx = cur_count - 1
+                    chosen_session = conn.Children(chosen_idx)
+                    for idx in range(cur_count):
+                        cand = conn.Children(idx)
+                        cand_id = str(getattr(cand, "Id", f"idx:{idx}"))
+                        if cand_id not in before_ids:
+                            chosen_idx = idx
+                            chosen_session = cand
+                            break
+                    child = SapSessionManager(connection_index=self.connection_index, session_index=chosen_idx)
+                    child._application = self._application
+                    child._connection = conn
+                    child._session = chosen_session
+                    child.wait_until_not_busy(timeout=5.0)
+                    child.maximize()
+                    logger.info("Segunda sesión SAP lista en índice %d (sesiones activas: %d).", chosen_idx, cur_count)
+                    return child
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+        logger.warning("Tiempo agotado esperando la nueva pestaña SAP; continuando en modo secuencial.")
+        return None
+
+    def close_session_window(self) -> None:
+        if self._session is None:
+            return
+        try:
+            self.dismiss_info_modal(timeout=0.5)
+            wnd0 = self._session.findById(WND_MAIN)
+            if wnd0 is not None:
+                wnd0.close()
+                time.sleep(0.3)
+        except Exception as exc:
+            logger.debug("Aviso cerrando ventana secundaria SAP: %s", exc)
+        finally:
+            self._session = None
+
     def return_to_main_menu(self) -> None:
         from itacamba_reportes.sap.selectors import SELECTORES_SAP
 
@@ -486,6 +601,10 @@ class SapSessionManager:
                     break
                 if self._is_logoff_popup() and self.element_exists("wnd[1]/usr/btnSPOP-OPTION2", timeout=0.3):
                     self.press_button("wnd[1]/usr/btnSPOP-OPTION2")
+                    time.sleep(0.4)
+                    continue
+                if self._is_info_popup() and self.element_exists(f"{active_wnd}/tbar[0]/btn[0]", timeout=0.3):
+                    self.press_button(f"{active_wnd}/tbar[0]/btn[0]")
                     time.sleep(0.4)
                     continue
                 if self.element_exists("wnd[1]/usr/btnSPOP-OPTION1", timeout=0.3):

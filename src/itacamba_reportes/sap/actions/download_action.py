@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -69,12 +70,11 @@ def finalize_sap_session(
         session_manager.return_to_main_menu()
 
 
-def execute_download_report(
+def _prepare_report_selection_screen(
     session_manager: SapSessionManager,
     config: SapDownloadConfig,
-    selectors: SelectoresSAP | None = None,
-) -> Path:
-    sel = selectors or SELECTORES_SAP
+    sel: SelectoresSAP,
+) -> None:
     tcode_lower = config.transaction.strip().lower()
     is_query = tcode_lower in ("zvcsd381", "zbcs", "query")
     is_gd20 = tcode_lower == "gd20"
@@ -207,10 +207,17 @@ def execute_download_report(
         elif config.period_high is not None and session_manager.element_exists(sel.gd20.period_high, timeout=2.0):
             session_manager.set_text(sel.gd20.period_high, str(config.period_high))
 
-    # Paso 5: Ejecutar reporte F8 y esperar carga real del ALV
-    logger.info("Ejecutando reporte en SAP con F8...")
-    session_manager.press_button(sel.barra.btn_execute_f8)
-    _wait_for_alv_after_f8(session_manager, sel, config.transaction, timeout=240.0)
+
+def _export_ready_alv(
+    session_manager: SapSessionManager,
+    config: SapDownloadConfig,
+    sel: SelectoresSAP,
+    return_to_menu: bool = True,
+) -> Path:
+    try:
+        session_manager.session.findById(sel.ventana.main).setFocus()
+    except Exception:
+        pass
 
     # Paso 6: Seleccion de layout ALV (por nombre o por fila, tipico en GD20)
     needs_layout = bool(config.layout_name or config.layout_row is not None)
@@ -234,14 +241,14 @@ def execute_download_report(
                 chosen_row = config.layout_row
 
                 # Busqueda dinamica por nombre si fue provisto (evita falso positivo cuando val_var es "")
-                target_name = (config.layout_name or "").strip().lower()
-                if target_name:
+                target_name_layout = (config.layout_name or "").strip().lower()
+                if target_name_layout:
                     try:
                         row_count = int(getattr(grid, "RowCount", 0))
                         for r in range(row_count):
                             val_var = str(grid.GetCellValue(r, "VARIANT") or "").strip().lower()
                             val_txt = str(grid.GetCellValue(r, "TEXT") or "").strip().lower()
-                            if (val_var and (target_name in val_var or val_var in target_name)) or (val_txt and target_name in val_txt):
+                            if (val_var and (target_name_layout in val_var or val_var in target_name_layout)) or (val_txt and target_name_layout in val_txt):
                                 chosen_row = r
                                 logger.info("Layout '%s' encontrado dinámicamente en fila %d (%s)", config.layout_name, r, val_txt)
                                 break
@@ -249,7 +256,7 @@ def execute_download_report(
                         logger.debug("Búsqueda por nombre de layout: %s", exc)
 
                 if chosen_row is None:
-                    if target_name:
+                    if target_name_layout:
                         raise SapExportError(f"Layout ALV requerido '{config.layout_name}' no encontrado en la grilla SAP.")
                     chosen_row = 0
 
@@ -295,7 +302,7 @@ def execute_download_report(
         else:
             logger.warning("No se detectó el botón de disposición ALV (btn[33]) tras ejecutar reporte.")
 
-    # Paso 7: Exportacion a archivo Excel / Hoja de Calculo
+    # Paso 7: Exportacion a archivo Excel / Hoja de Calculo (1er popup Permitir, 2do popup Rechazar -> no abre Excel)
     export_started_at = time.time()
     target_name = Path(config.export_filename).name
     name_variants = list(dict.fromkeys([
@@ -314,7 +321,13 @@ def execute_download_report(
     found_file: Path | None = None
     pre_export_excel_pids = get_running_excel_pids()
 
-    with SapSecurityWatchdog(remember_decision=True, excel_pids_before=pre_export_excel_pids):
+    with SapSecurityWatchdog(
+        remember_decision=False,
+        deny_program_execution=True,
+        excel_pids_before=pre_export_excel_pids,
+        expected_paths=candidate_paths,
+        export_started_at=export_started_at,
+    ):
         try:
             logger.info("Iniciando exportación a Excel en SAP (sendVKey 43 / Menú)...")
             filename_base = Path(config.export_filename).stem
@@ -354,12 +367,17 @@ def execute_download_report(
 
             if session_manager.element_exists(sel.gd20.export_btn_replace, timeout=5.0):
                 session_manager.press_button(sel.gd20.export_btn_replace)
-                time.sleep(1.5)
+                time.sleep(1.0)
+
+            # Confirmar el modal SAP 'Información: La aplicación no se puede iniciar automáticamente' (✓)
+            if hasattr(session_manager, "dismiss_info_modal"):
+                session_manager.dismiss_info_modal(timeout=2.5)
         except Exception as exc:
             raise SapExportError(f"Fallo durante la exportacion en transaccion {config.transaction}: {exc}") from exc
 
         # Paso 8: Retorno limpio al menu principal de SAP (SIN desloguear ni matar procesos)
-        session_manager.return_to_main_menu()
+        if return_to_menu:
+            session_manager.return_to_main_menu()
 
         # Paso 11: Resolucion del archivo recien exportado y espera breve de estabilidad de tamano
         deadline = time.time() + 30.0
@@ -390,13 +408,14 @@ def execute_download_report(
             f"No se detectó un archivo recién exportado para '{target_name}' tras la exportación en {config.transaction}."
         )
 
-    # Cerrar automaticamente el libro Excel que SAP pudo haber abierto para liberar bloqueos
+    # Respaldo silencioso: solo cerrar Excel si alguna regla previa de SAP llego a abrir un proceso nuevo
     spawned_excel_pids = get_running_excel_pids() - pre_export_excel_pids
-    close_excel_workbook_by_name(
-        [found_file.name, target_name, *name_variants],
-        wait_timeout=4.5,
-        spawned_pids=spawned_excel_pids,
-    )
+    if spawned_excel_pids:
+        close_excel_workbook_by_name(
+            [found_file.name, target_name, *name_variants],
+            wait_timeout=4.5,
+            spawned_pids=spawned_excel_pids,
+        )
 
     if config.target_dir:
         target_dir = Path(config.target_dir)
@@ -422,9 +441,74 @@ def execute_download_report(
         out_path = found_file
 
     spawned_excel_pids = get_running_excel_pids() - pre_export_excel_pids
-    close_excel_workbook_by_name([out_path.name, target_name], wait_timeout=0.0, spawned_pids=spawned_excel_pids)
+    if spawned_excel_pids:
+        close_excel_workbook_by_name([out_path.name, target_name], wait_timeout=0.0, spawned_pids=spawned_excel_pids)
     logger.info("Descarga parametrizada de %s finalizada: %s", config.transaction, out_path)
     return out_path
+
+
+def execute_download_report(
+    session_manager: SapSessionManager,
+    config: SapDownloadConfig,
+    selectors: SelectoresSAP | None = None,
+) -> Path:
+    sel = selectors or SELECTORES_SAP
+    _prepare_report_selection_screen(session_manager, config, sel)
+    logger.info("Ejecutando reporte en SAP con F8...")
+    session_manager.press_button(sel.barra.btn_execute_f8)
+    _wait_for_alv_after_f8(session_manager, sel, config.transaction, timeout=240.0)
+    return _export_ready_alv(session_manager, config, sel, return_to_menu=True)
+
+
+def _run_f8_in_session_thread(
+    connection_index: int,
+    session_index: int,
+    transaction: str,
+    sel: SelectoresSAP,
+    errors: dict[str, Exception],
+    key: str,
+    fallback_mgr: SapSessionManager | None = None,
+) -> None:
+    com_init = False
+    try:
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            com_init = True
+        except Exception:
+            pass
+
+        thread_mgr = fallback_mgr
+        if com_init:
+            try:
+                import win32com.client
+                sap_gui = win32com.client.GetObject("SAPGUI")
+                app = sap_gui.GetScriptingEngine
+                conn = app.Children(connection_index)
+                sess = conn.Children(session_index)
+                thread_mgr = SapSessionManager(connection_index=connection_index, session_index=session_index)
+                thread_mgr._application = app
+                thread_mgr._connection = conn
+                thread_mgr._session = sess
+            except Exception:
+                thread_mgr = fallback_mgr
+
+        if thread_mgr is None:
+            raise SapExportError(f"No se pudo vincular sesión SAP ({session_index}) para ejecutar {transaction}.")
+
+        logger.info("Ejecutando %s en paralelo (sesión SAP #%d -> F8)...", transaction, session_index)
+        thread_mgr.press_button(sel.barra.btn_execute_f8)
+        _wait_for_alv_after_f8(thread_mgr, sel, transaction, timeout=240.0)
+        logger.info("ALV listo en paralelo para %s (sesión SAP #%d).", transaction, session_index)
+    except Exception as exc:
+        errors[key] = exc
+    finally:
+        if com_init:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
 
 
 def execute_download_all_sap(
@@ -437,11 +521,13 @@ def execute_download_all_sap(
     date_from_query: str | None = None,
     date_to_query: str | None = None,
     close_at_end: bool = True,
+    parallel_sessions: bool = True,
 ) -> dict[str, Path]:
     from itacamba_reportes.core.settings import EnvConfig
     from itacamba_reportes.sap.config import CONFIG_GD20, CONFIG_QUERY
 
     mgr = session_manager or SapSessionManager()
+    sel = SELECTORES_SAP
     logger.info("Iniciando ciclo unificado de descargas SAP (GD20 y Query)...")
 
     if target_dir is not None:
@@ -459,44 +545,87 @@ def execute_download_all_sap(
     # 1. Asegurar conexion y login una sola vez
     mgr.ensure_connected_and_ready(auto_launch=True)
 
+    cfg_gd20 = CONFIG_GD20.to_download_config(
+        target_dir=gd20_dir,
+        period_override=period_gd20,
+        period_high_override=period_high_gd20,
+        year_override=year_gd20,
+        year_high_override=year_high_gd20,
+    )
+    if gd20_name:
+        cfg_gd20.export_filename = gd20_name
+
+    cfg_query = CONFIG_QUERY.to_download_config(
+        target_dir=query_dir,
+        date_from_override=date_from_query,
+        date_to_override=date_to_query,
+    )
+    if query_name:
+        cfg_query.export_filename = query_name
+
     results: dict[str, Path] = {}
+    mgr_query: SapSessionManager | None = None
 
     try:
-        # 2. Descarga GD20 (Mes/año en curso o indicado)
-        cfg_gd20 = CONFIG_GD20.to_download_config(
-            target_dir=gd20_dir,
-            period_override=period_gd20,
-            period_high_override=period_high_gd20,
-            year_override=year_gd20,
-            year_high_override=year_high_gd20,
-        )
-        if gd20_name:
-            cfg_gd20.export_filename = gd20_name
-        logger.info(
-            "--> [1/2] Ejecutando descarga GD20 (Ejercicio: %s%s, Períodos: %s a %s)...",
-            cfg_gd20.year_low,
-            f"..{cfg_gd20.year_high}" if cfg_gd20.year_high else "",
-            cfg_gd20.period_low,
-            cfg_gd20.period_high,
-        )
-        path_gd20 = execute_download_report(mgr, cfg_gd20)
-        results["gd20"] = path_gd20
-        logger.info("[OK] GD20 descargado exitosamente: %s", path_gd20)
+        if parallel_sessions and hasattr(mgr, "create_child_session"):
+            cand_child = mgr.create_child_session(timeout=10.0)
+            if isinstance(cand_child, SapSessionManager):
+                mgr_query = cand_child
 
-        # 3. Descarga Query (3 meses atras siempre)
-        cfg_query = CONFIG_QUERY.to_download_config(
-            target_dir=query_dir,
-            date_from_override=date_from_query,
-            date_to_override=date_to_query,
-        )
-        if query_name:
-            cfg_query.export_filename = query_name
-        logger.info("--> [2/2] Ejecutando descarga Query ZVCSD381 (Rango: %s a %s)...", cfg_query.date_from, cfg_query.date_to)
-        path_query = execute_download_report(mgr, cfg_query)
-        results["query"] = path_query
-        logger.info("[OK] Query ZVCSD381 descargado exitosamente: %s", path_query)
+        if mgr_query is not None:
+            logger.info("Modo paralelo activo: preparando GD20 (sesión #%d) y ZVCSD381 (sesión #%d)...", mgr.session_index, mgr_query.session_index)
+            _prepare_report_selection_screen(mgr, cfg_gd20, sel)
+            _prepare_report_selection_screen(mgr_query, cfg_query, sel)
+
+            errors: dict[str, Exception] = {}
+            t_gd20 = threading.Thread(
+                target=_run_f8_in_session_thread,
+                args=(mgr.connection_index, mgr.session_index, cfg_gd20.transaction, sel, errors, "gd20", mgr),
+                name="SapF8-GD20",
+            )
+            t_query = threading.Thread(
+                target=_run_f8_in_session_thread,
+                args=(mgr_query.connection_index, mgr_query.session_index, cfg_query.transaction, sel, errors, "query", mgr_query),
+                name="SapF8-QUERY",
+            )
+            t_gd20.start()
+            t_query.start()
+            t_gd20.join()
+            t_query.join()
+
+            if errors:
+                first_key, first_err = next(iter(errors.items()))
+                raise SapExportError(f"Error en ejecución paralela SAP ({first_key}): {first_err}") from first_err
+
+            logger.info("--> [1/2] Exportando ALV de GD20 (sesión #%d)...", mgr.session_index)
+            results["gd20"] = _export_ready_alv(mgr, cfg_gd20, sel, return_to_menu=True)
+            logger.info("[OK] GD20 descargado exitosamente: %s", results["gd20"])
+
+            logger.info("--> [2/2] Exportando ALV de Query ZVCSD381 (sesión #%d)...", mgr_query.session_index)
+            results["query"] = _export_ready_alv(mgr_query, cfg_query, sel, return_to_menu=False)
+            logger.info("[OK] Query ZVCSD381 descargado exitosamente: %s", results["query"])
+        else:
+            # Respaldo secuencial automatico si SAP no permite abrir una 2da pestaña
+            logger.info(
+                "--> [1/2] Ejecutando descarga GD20 (Ejercicio: %s%s, Períodos: %s a %s)...",
+                cfg_gd20.year_low,
+                f"..{cfg_gd20.year_high}" if cfg_gd20.year_high else "",
+                cfg_gd20.period_low,
+                cfg_gd20.period_high,
+            )
+            results["gd20"] = execute_download_report(mgr, cfg_gd20, sel)
+            logger.info("[OK] GD20 descargado exitosamente: %s", results["gd20"])
+
+            logger.info("--> [2/2] Ejecutando descarga Query ZVCSD381 (Rango: %s a %s)...", cfg_query.date_from, cfg_query.date_to)
+            results["query"] = execute_download_report(mgr, cfg_query, sel)
+            logger.info("[OK] Query ZVCSD381 descargado exitosamente: %s", results["query"])
 
     finally:
+        if mgr_query is not None:
+            try:
+                mgr_query.close_session_window()
+            except Exception:
+                pass
         # 4. Cierre en 2 niveles si se solicita (o retorno limpio a Easy Access)
         finalize_sap_session(mgr, close_at_end=close_at_end)
 

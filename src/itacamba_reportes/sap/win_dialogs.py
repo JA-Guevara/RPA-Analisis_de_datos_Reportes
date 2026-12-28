@@ -14,7 +14,29 @@ _SECURITY_TITLES = ("seguridad sap gui", "sap gui security")
 _OVERWRITE_TITLES = ("confirmar guardar como", "confirm save as")
 _REMEMBER_TOKENS = ("recordar", "remember")
 _ALLOW_TOKENS = ("permitir", "allow", "si", "sí", "yes")
+_DENY_TOKENS = ("rechazar", "deny", "denegar", "cancelar", "cancel", "no")
 _OVERWRITE_ALLOW_TOKENS = ("si", "sí", "yes", "reemplazar", "replace")
+_EXEC_POPUP_BODY_TOKENS = (
+    "ejecutar el siguiente programa",
+    "mostrar el siguiente fichero",
+    "acceso a este programa/fichero",
+    "start the following program",
+    "display the following file",
+    "execute the following",
+    "open the following file",
+    "iniciar el programa",
+    "abrir el fichero",
+    "abrir el archivo",
+)
+_FILE_WRITE_BODY_TOKENS = (
+    "crear el fichero",
+    "crear el archivo",
+    "modificar el directorio",
+    "escribir en el fichero",
+    "create the file",
+    "write to the file",
+    "modify the directory",
+)
 _EXCEL_AUTH_TITLE_TOKENS = (
     "iniciar sesión",
     "iniciar sesion",
@@ -86,7 +108,11 @@ def _has_excel_window() -> bool:
     return found["value"]
 
 
-def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
+def dismiss_sap_security_popup(
+    remember_decision: bool = False,
+    deny_program_execution: bool = True,
+    file_already_created: bool = False,
+) -> int:
     try:
         import win32con
         import win32gui
@@ -131,16 +157,23 @@ def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
         remember_hwnd: int | None = None
         allow_hwnd: int | None = None
         allow_caption = ""
+        deny_hwnd: int | None = None
+        deny_caption = ""
+        body_parts: list[str] = []
         allowed_words = _ALLOW_TOKENS if kind == "security" else _OVERWRITE_ALLOW_TOKENS
 
         for ch in children:
             try:
-                if not (win32gui.IsWindowVisible(ch) and win32gui.IsWindowEnabled(ch)):
+                if not win32gui.IsWindowVisible(ch):
                     continue
                 cls_name = (win32gui.GetClassName(ch) or "").lower()
-                if "button" not in cls_name:
-                    continue
                 caption_raw = win32gui.GetWindowText(ch) or ""
+                if "button" not in cls_name:
+                    if caption_raw.strip():
+                        body_parts.append(caption_raw.strip().lower())
+                    continue
+                if not win32gui.IsWindowEnabled(ch):
+                    continue
                 caption = _clean_caption(caption_raw)
                 if not caption:
                     continue
@@ -150,10 +183,24 @@ def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
                     if allow_hwnd is None:
                         allow_hwnd = ch
                         allow_caption = caption_raw.replace("&", "").strip()
+                elif kind == "security" and (caption in _DENY_TOKENS or any(caption.startswith(w) for w in _DENY_TOKENS)):
+                    if deny_hwnd is None:
+                        deny_hwnd = ch
+                        deny_caption = caption_raw.replace("&", "").strip()
             except Exception:
                 continue
 
-        if allow_hwnd is None:
+        body_text = " ".join(body_parts)
+        is_exec_popup = False
+        if kind == "security" and deny_program_execution and deny_hwnd is not None:
+            if any(tok in body_text for tok in _EXEC_POPUP_BODY_TOKENS):
+                is_exec_popup = True
+            elif file_already_created and not any(tok in body_text for tok in _FILE_WRITE_BODY_TOKENS):
+                is_exec_popup = True
+
+        target_btn = deny_hwnd if is_exec_popup else allow_hwnd
+        target_caption = (deny_caption or "Rechazar") if is_exec_popup else (allow_caption or "Permitir")
+        if target_btn is None:
             continue
 
         try:
@@ -163,7 +210,7 @@ def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
             except Exception:
                 pass
 
-            if remember_decision and remember_hwnd is not None:
+            if not is_exec_popup and remember_decision and remember_hwnd is not None:
                 try:
                     checked = win32gui.SendMessage(remember_hwnd, win32con.BM_GETCHECK, 0, 0)
                     if checked != win32con.BST_CHECKED:
@@ -172,11 +219,18 @@ def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
                 except Exception:
                     pass
 
-            win32gui.PostMessage(allow_hwnd, win32con.BM_CLICK, 0, 0)
+            win32gui.PostMessage(target_btn, win32con.BM_CLICK, 0, 0)
             handled += 1
-            logger.info("Popup Win32 '%s' aceptado automáticamente (%s).", title, allow_caption or "Permitir")
+            if is_exec_popup:
+                logger.info(
+                    "Popup Win32 '%s' rechazado automáticamente (%s) para impedir apertura de Excel.",
+                    title,
+                    target_caption,
+                )
+            else:
+                logger.info("Popup Win32 '%s' aceptado automáticamente (%s).", title, target_caption)
         except Exception as exc:
-            logger.debug("No se pudo confirmar popup '%s': %s", title, exc)
+            logger.debug("No se pudo gestionar popup '%s': %s", title, exc)
 
     return handled
 
@@ -184,21 +238,42 @@ def dismiss_sap_security_popup(remember_decision: bool = True) -> int:
 class SapSecurityWatchdog:
     def __init__(
         self,
-        remember_decision: bool = True,
-        poll_interval: float = 0.35,
+        remember_decision: bool = False,
+        deny_program_execution: bool = True,
+        poll_interval: float = 0.30,
         excel_pids_before: set[int] | None = None,
+        expected_paths: list[Path] | tuple[Path, ...] | None = None,
+        export_started_at: float | None = None,
     ) -> None:
         self.remember_decision = remember_decision
+        self.deny_program_execution = deny_program_execution
         self.poll_interval = poll_interval
         self._excel_pids_before = set(excel_pids_before) if excel_pids_before is not None else None
+        self._expected_paths = tuple(expected_paths or ())
+        self._export_started_at = export_started_at
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.dismissed_count = 0
 
+    def _is_expected_file_created(self) -> bool:
+        if not self._expected_paths or self._export_started_at is None:
+            return False
+        for p in self._expected_paths:
+            try:
+                if p.exists() and p.is_file() and p.stat().st_size > 0 and p.stat().st_mtime >= (self._export_started_at - 2.0):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.dismissed_count += dismiss_sap_security_popup(remember_decision=self.remember_decision)
+                self.dismissed_count += dismiss_sap_security_popup(
+                    remember_decision=self.remember_decision,
+                    deny_program_execution=self.deny_program_execution,
+                    file_already_created=self._is_expected_file_created(),
+                )
                 if self._excel_pids_before is not None:
                     spawned = get_running_excel_pids() - self._excel_pids_before
                     if spawned:

@@ -3875,6 +3875,143 @@ class TestEltPipeline(unittest.TestCase):
         finally:
             conn_mod.set_engine(orig_eng)
 
+    def test_sap_two_stage_security_popup_info_modal_and_parallel_sessions(self):
+        from itacamba_reportes.sap.actions.download_action import execute_download_all_sap
+        from itacamba_reportes.sap.session import SapSessionManager
+        from itacamba_reportes.sap.win_dialogs import dismiss_sap_security_popup
+
+        # 1. Popup #1 ("crear el fichero") -> Permitir; Popup #2 ("ejecutar el siguiente programa") -> Rechazar (sin Recordar)
+        fake_win32con = SimpleNamespace(BM_GETCHECK=0x00F0, BM_CLICK=0x00F5, BST_CHECKED=1)
+
+        def _run_security_popup(body_msg: str, remember: bool = True):
+            posted: list[tuple[int, int]] = []
+            sent: list[tuple[int, int]] = []
+            titles = {
+                100: "Seguridad SAP GUI",
+                101: body_msg,
+                102: "&Recordar mi decisión",
+                103: "&Permitir",
+                104: "&Rechazar",
+            }
+            classes = {101: "Static", 102: "Button", 103: "Button", 104: "Button"}
+
+            class _FakeGui:
+                @staticmethod
+                def IsWindowVisible(hwnd): return True
+                @staticmethod
+                def IsWindowEnabled(hwnd): return True
+                @staticmethod
+                def GetWindowText(hwnd): return titles.get(hwnd, "")
+                @staticmethod
+                def GetClassName(hwnd): return classes.get(hwnd, "#32770")
+                @staticmethod
+                def EnumWindows(cb, extra): cb(100, extra)
+                @staticmethod
+                def EnumChildWindows(parent, cb, extra):
+                    for ch in (101, 102, 103, 104):
+                        cb(ch, extra)
+                @staticmethod
+                def SetForegroundWindow(hwnd): pass
+                @staticmethod
+                def SendMessage(hwnd, msg, wparam, lparam):
+                    sent.append((hwnd, msg))
+                    return 0
+                @staticmethod
+                def PostMessage(hwnd, msg, wparam, lparam):
+                    posted.append((hwnd, msg))
+
+            with patch.dict(sys.modules, {"win32gui": _FakeGui, "win32con": fake_win32con}), \
+                 patch("itacamba_reportes.sap.win_dialogs.time.sleep", return_value=None):
+                cnt = dismiss_sap_security_popup(remember_decision=remember, deny_program_execution=True)
+            return cnt, sent, posted
+
+        cnt1, sent1, posted1 = _run_security_popup(
+            "El sistema está intentando crear el fichero C:\\Downloads\\GD20.xlsx en el siguiente directorio:",
+            remember=False,
+        )
+        self.assertEqual(cnt1, 1)
+        self.assertEqual(posted1, [(103, fake_win32con.BM_CLICK)])  # Permitir
+        self.assertEqual(sent1, [])
+
+        cnt2, sent2, posted2 = _run_security_popup(
+            "El sistema está intentando ejecutar el siguiente programa o mostrar el siguiente fichero: GD20.xlsx",
+            remember=True,
+        )
+        self.assertEqual(cnt2, 1)
+        self.assertEqual(posted2, [(104, fake_win32con.BM_CLICK)])  # Rechazar
+        self.assertEqual(sent2, [])  # Nunca marca 'Recordar' al rechazar
+
+        # 2. Modal SAP #3 ('Información': La aplicación no se puede iniciar automáticamente) -> pulsa btn[0] (✓)
+        mgr_modal = SapSessionManager()
+        btn_ok = MagicMock()
+        modal_state = {"open": True}
+        def _close_modal():
+            modal_state["open"] = False
+        btn_ok.press.side_effect = _close_modal
+
+        fake_sess = MagicMock()
+        type(fake_sess).ActiveWindow = property(
+            lambda _s: SimpleNamespace(Name="wnd[1]", Text="Información") if modal_state["open"]
+            else SimpleNamespace(Name="wnd[0]", Text="GD20")
+        )
+        fake_sess.findById.side_effect = lambda sel: btn_ok if sel == "wnd[1]/tbar[0]/btn[0]" else None
+        mgr_modal._session = fake_sess
+        with patch("itacamba_reportes.sap.session.time.sleep", return_value=None):
+            self.assertTrue(mgr_modal.dismiss_info_modal(timeout=1.0))
+        btn_ok.press.assert_called_once()
+        self.assertFalse(modal_state["open"])
+
+        # 3. create_child_session() y flujo paralelo de 2 pestañas (GD20 + ZVCSD381) con cierre limpio
+        sess0 = MagicMock(Id="/app/con[0]/ses[0]", Busy=False)
+        sess1 = MagicMock(Id="/app/con[0]/ses[1]", Busy=False)
+        children_list = [sess0]
+
+        class _FakeChildren:
+            @property
+            def Count(self): return len(children_list)
+            def __call__(self, idx): return children_list[idx]
+
+        fake_conn = SimpleNamespace(Children=_FakeChildren())
+        sess0.CreateSession.side_effect = lambda: children_list.append(sess1)
+
+        mgr0 = SapSessionManager(connection_index=0, session_index=0)
+        mgr0._application = SimpleNamespace()
+        mgr0._connection = fake_conn
+        mgr0._session = sess0
+
+        with patch("itacamba_reportes.sap.session.time.sleep", return_value=None):
+            child = mgr0.create_child_session(timeout=2.0)
+        self.assertIsInstance(child, SapSessionManager)
+        self.assertEqual(child.session_index, 1)
+
+        # Ejecutar execute_download_all_sap en paralelo con 2 sesiones verificando F8 paralelo + export secuencial
+        mgr_p0 = SapSessionManager(connection_index=0, session_index=0)
+        mgr_p1 = SapSessionManager(connection_index=0, session_index=1)
+        mgr_p0._session = MagicMock()
+        mgr_p1._session = MagicMock()
+        prep_calls: list[str] = []
+        f8_calls: list[str] = []
+        exp_calls: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            with patch.object(mgr_p0, "ensure_connected_and_ready"), \
+                 patch.object(mgr_p0, "create_child_session", return_value=mgr_p1), \
+                 patch.object(mgr_p1, "close_session_window") as m_close_child, \
+                 patch("itacamba_reportes.sap.actions.download_action.finalize_sap_session") as m_fin, \
+                 patch("itacamba_reportes.sap.actions.download_action._prepare_report_selection_screen", side_effect=lambda m, cfg, s: prep_calls.append(cfg.transaction)), \
+                 patch("itacamba_reportes.sap.actions.download_action._run_f8_in_session_thread", side_effect=lambda ci, si, tx, s, errs, k, fm=None: f8_calls.append(f"{k}:{si}")), \
+                 patch("itacamba_reportes.sap.actions.download_action._export_ready_alv", side_effect=lambda m, cfg, s, return_to_menu=True: (exp_calls.append(cfg.transaction), out_dir / cfg.export_filename)[1]):
+                res = execute_download_all_sap(mgr_p0, target_dir=out_dir, close_at_end=False)
+
+        self.assertEqual(prep_calls, ["gd20", "ZVCSD381"])
+        self.assertEqual(sorted(f8_calls), ["gd20:0", "query:1"])
+        self.assertEqual(exp_calls, ["gd20", "ZVCSD381"])
+        self.assertEqual(res["gd20"].name, "GD20.xlsx")
+        self.assertEqual(res["query"].name, "QUERY.xlsx")
+        m_close_child.assert_called_once()
+        m_fin.assert_called_once_with(mgr_p0, close_at_end=False)
+
 
 if __name__ == "__main__":
     unittest.main()
