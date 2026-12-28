@@ -284,6 +284,20 @@ class SapSessionManager:
         except Exception:
             pass
 
+    def refresh_session(self) -> Any:
+        try:
+            import win32com.client
+            sap_gui_auto = win32com.client.GetObject("SAPGUI")
+            app = sap_gui_auto.GetScriptingEngine
+            conn = app.Children(self.connection_index)
+            sess = conn.Children(self.session_index)
+            self._application = app
+            self._connection = conn
+            self._session = sess
+        except Exception as exc:
+            logger.debug("No se pudo refrescar sesión SAP #%d: %s", self.session_index, exc)
+        return self._session
+
     def find_element(self, selector: str, timeout: float = 10.0, step: float = 0.5) -> Any:
         elapsed = 0.0
         while elapsed < timeout:

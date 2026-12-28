@@ -214,8 +214,23 @@ def _export_ready_alv(
     sel: SelectoresSAP,
     return_to_menu: bool = True,
 ) -> Path:
+    if hasattr(session_manager, "refresh_session"):
+        session_manager.refresh_session()
+    session_manager.maximize(sel.ventana.main)
     try:
         session_manager.session.findById(sel.ventana.main).setFocus()
+    except Exception as exc:
+        logger.warning("Aviso enfocando ventana SAP para %s: %s", config.transaction, exc)
+    try:
+        act_wnd = getattr(session_manager.session, "ActiveWindow", None)
+        tx_live = str(getattr(getattr(session_manager.session, "Info", None), "Transaction", "") or "")
+        logger.info(
+            "Estado ventana SAP antes de exportar %s: tx=%s, active=%s (%s)",
+            config.transaction,
+            tx_live or "?",
+            getattr(act_wnd, "Name", "?"),
+            getattr(act_wnd, "Text", ""),
+        )
     except Exception:
         pass
 
@@ -338,15 +353,40 @@ def _export_ready_alv(
                 session_manager.send_vkey(43, window_id=sel.ventana.main)
                 time.sleep(1.5)
                 if session_manager.element_exists(sel.gd20.export_filename, timeout=3.0) or \
-                   session_manager.element_exists(sel.gd20.export_btn_generate, timeout=3.0):
+                   session_manager.element_exists(sel.gd20.export_btn_generate, timeout=3.0) or \
+                   session_manager.element_exists(sel.gd20.export_dir_path, timeout=1.0):
                     exported_dialog_opened = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Aviso enviando sendVKey(43) en %s: %s", config.transaction, exc)
 
-            if not exported_dialog_opened and session_manager.element_exists(sel.gd20.menu_export_excel, timeout=5.0):
-                session_manager.session.findById(sel.gd20.menu_export_excel).select()
-                time.sleep(1.5)
-                exported_dialog_opened = True
+            if not exported_dialog_opened:
+                if session_manager.element_exists(sel.gd20.menu_export_excel, timeout=5.0):
+                    session_manager.session.findById(sel.gd20.menu_export_excel).select()
+                    time.sleep(1.5)
+                    exported_dialog_opened = True
+                else:
+                    try:
+                        act_wnd = getattr(session_manager.session, "ActiveWindow", None)
+                        logger.warning(
+                            "No se abrió diálogo de exportación tras sendVKey(43) ni menú en %s (active=%s, title=%s).",
+                            config.transaction,
+                            getattr(act_wnd, "Name", "?"),
+                            getattr(act_wnd, "Text", ""),
+                        )
+                    except Exception:
+                        pass
+
+            # Si SAP solicita primero formato de hoja de calculo (modal wnd[1] con btn[0] sin DY_PATH ni FILE_NAME)
+            if (
+                not session_manager.element_exists(sel.gd20.export_filename, timeout=0.0)
+                and not session_manager.element_exists(sel.gd20.export_dir_path, timeout=0.0)
+                and not session_manager.element_exists(sel.gd20.export_btn_generate, timeout=0.0)
+                and getattr(session_manager.session.ActiveWindow, "Name", "") == "wnd[1]"
+                and session_manager.element_exists("wnd[1]/tbar[0]/btn[0]", timeout=0.5)
+            ):
+                logger.info("Confirmando diálogo intermedio de formato de hoja de cálculo en %s (btn[0])...", config.transaction)
+                session_manager.press_button("wnd[1]/tbar[0]/btn[0]", timeout=2.0)
+                time.sleep(1.2)
 
             # Diálogo de exportación
             if session_manager.element_exists(sel.gd20.export_filename, timeout=3.0):
@@ -590,16 +630,20 @@ def execute_download_all_sap(
             )
             t_gd20.start()
             t_query.start()
+
+            # Exportar GD20 apenas termine su F8 (~2s) mientras ZVCSD381 sigue calculando en SAP
             t_gd20.join()
-            t_query.join()
+            if "gd20" in errors:
+                t_query.join()
+                raise SapExportError(f"Error en ejecución paralela SAP (gd20): {errors['gd20']}") from errors["gd20"]
 
-            if errors:
-                first_key, first_err = next(iter(errors.items()))
-                raise SapExportError(f"Error en ejecución paralela SAP ({first_key}): {first_err}") from first_err
-
-            logger.info("--> [1/2] Exportando ALV de GD20 (sesión #%d)...", mgr.session_index)
+            logger.info("--> [1/2] Exportando ALV de GD20 (sesión #%d) mientras Query sigue ejecutándose...", mgr.session_index)
             results["gd20"] = _export_ready_alv(mgr, cfg_gd20, sel, return_to_menu=True)
             logger.info("[OK] GD20 descargado exitosamente: %s", results["gd20"])
+
+            t_query.join()
+            if "query" in errors:
+                raise SapExportError(f"Error en ejecución paralela SAP (query): {errors['query']}") from errors["query"]
 
             logger.info("--> [2/2] Exportando ALV de Query ZVCSD381 (sesión #%d)...", mgr_query.session_index)
             results["query"] = _export_ready_alv(mgr_query, cfg_query, sel, return_to_menu=False)
@@ -623,9 +667,13 @@ def execute_download_all_sap(
     finally:
         if mgr_query is not None:
             try:
+                if hasattr(mgr_query, "refresh_session"):
+                    mgr_query.refresh_session()
                 mgr_query.close_session_window()
             except Exception:
                 pass
+        if hasattr(mgr, "refresh_session"):
+            mgr.refresh_session()
         # 4. Cierre en 2 niveles si se solicita (o retorno limpio a Easy Access)
         finalize_sap_session(mgr, close_at_end=close_at_end)
 

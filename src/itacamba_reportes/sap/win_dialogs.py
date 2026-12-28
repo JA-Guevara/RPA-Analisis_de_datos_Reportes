@@ -302,6 +302,19 @@ def _matches_target(candidate_name: str, target_names: set[str], target_stems: s
 
 
 def _close_matching_excel_once(target_names: set[str], target_stems: set[str]) -> int:
+    result = {"closed": 0}
+
+    def _worker() -> None:
+        result["closed"] = _close_matching_excel_once_impl(target_names, target_stems)
+
+    # Ejecuta COM de Excel en un hilo aislado para no alterar el apartamento COM de SAP GUI en el hilo principal
+    t = threading.Thread(target=_worker, daemon=True, name="ExcelComCloser")
+    t.start()
+    t.join(timeout=8.0)
+    return result["closed"]
+
+
+def _close_matching_excel_once_impl(target_names: set[str], target_stems: set[str]) -> int:
     try:
         import pythoncom
         import win32com.client
