@@ -4,8 +4,9 @@ import logging
 from datetime import date, timedelta
 from pathlib import Path
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
-from itacamba_reportes.core.db.connection import engine, execute_sql_script
+from itacamba_reportes.core.db.connection import engine, execute_sql_script, get_engine
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +51,16 @@ def transform_despacho_mes(
         is_fin_de_mes=is_fin_de_mes,
         incluir_hasta=incluir_hasta,
     )
+    active_eng = engine if isinstance(engine, Engine) else get_engine()
     eff_period = resolve_effective_target_month(
         corte_fecha=corte_fecha,
         is_fin_de_mes=is_fin_de_mes,
         incluir_hasta=incluir_hasta,
-    ) or infer_dominant_period("int_query", eng=engine)
+    ) or infer_dominant_period("int_query", eng=active_eng)
     if eff_period is None:
         ref_dt = date.today() if is_fin_de_mes else (date.today() - timedelta(days=1))
         eff_period = (ref_dt.year, ref_dt.month)
-    validate_proyeccion_period(eff_period[0], eff_period[1], eng=engine)
+    validate_proyeccion_period(eff_period[0], eff_period[1], eng=active_eng)
 
     sql_script = SQL_PATH.read_text(encoding="utf-8")
     if "/* DIA_CORTE */" in sql_script:
@@ -71,10 +73,10 @@ def transform_despacho_mes(
             "mes_corte": int(eff_period[1]),
         }
 
-    with engine.begin() as conn:
+    with active_eng.begin() as conn:
         execute_sql_script(conn, sql_script, sql_params)
 
-    with engine.connect() as conn:
+    with active_eng.connect() as conn:
         rows = conn.execute(text("SELECT COUNT(*) FROM int_despacho_mes")).scalar() or 0
         excluded_cement = conn.execute(text("""
             SELECT COUNT(*) FROM (

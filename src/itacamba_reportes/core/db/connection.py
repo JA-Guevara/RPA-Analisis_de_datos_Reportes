@@ -7,8 +7,9 @@ import urllib.parse
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect as sa_inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.inspection import _inspects
 from sqlalchemy.orm import Session, sessionmaker
 
 from itacamba_reportes.core.settings import EnvConfig
@@ -222,6 +223,12 @@ def execute_sql_script(conn: Any, sql_script: str, params: dict[str, Any] | None
 class _LazyEngine:
     def __getattr__(self, name: str) -> Any:
         return getattr(get_engine(), name)
+
+
+@_inspects(_LazyEngine)
+def _inspect_lazy_engine(subject: _LazyEngine) -> Any:
+    _ = subject
+    return sa_inspect(get_engine())
 
 
 engine: Engine = _LazyEngine()  # type: ignore

@@ -3865,6 +3865,10 @@ class TestEltPipeline(unittest.TestCase):
 
             # 6. CLI sync-views funciona y gd20/transform.sql normaliza GENERIC en SELECT final sin tocar ingreso_bruto
             self.assertEqual(main(["sync-views"]), 0)
+            from sqlalchemy import inspect as sa_inspect
+            from itacamba_reportes.core.audit.period_control import infer_dominant_period
+            self.assertTrue(sa_inspect(conn_mod.engine).has_table("int_ventas_bi"))
+            self.assertIsNone(infer_dominant_period("int_query", eng=conn_mod.engine))
             gd_sql = (Path(__file__).resolve().parents[1] / "src" / "itacamba_reportes" / "inputs" / "gd20" / "transform.sql").read_text(encoding="utf-8")
             self.assertIn("= 'GENERIC' THEN 'EXPORTACION'", gd_sql)
             self.assertIn("UPPER(s1.dpto) = 'GENERIC' AND UPPER(s1.incoterms) = 'FCA'", gd_sql)
