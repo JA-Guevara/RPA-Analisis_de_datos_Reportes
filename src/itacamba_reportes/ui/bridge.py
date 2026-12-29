@@ -390,6 +390,14 @@ class BotBridge:
                 self._execution_state["step_statuses"][step_num] = "pending"
 
         def _on_error(step_num: int, step_name: str, elapsed: float, exc: Exception) -> None:
+            if self._stop_requested:
+                with self._execution_lock:
+                    self._execution_state["step_statuses"][step_num] = "pending"
+                    self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
+                    self._execution_state["has_error"] = True
+                    self._execution_state["error_message"] = "Ejecución cancelada por el usuario"
+                logger.warning("Paso %d (%s) interrumpido por cancelación del usuario.", step_num, step_name)
+                return
             with self._execution_lock:
                 self._execution_state["step_statuses"][step_num] = "error"
                 self._execution_state["step_times"][step_num] = f"{elapsed:.1f}s"
@@ -504,6 +512,13 @@ class BotBridge:
                 date_to_query=date_to_query,
                 sap_lock=self._sap_op_lock,
             )
+        else:
+            from itacamba_reportes.core.orchestrator import check_sap_inputs_freshness
+            logger.info(
+                "Modo SIN descarga SAP: procesando insumos locales existentes "
+                "(activa 'Descargar insumos desde SAP' para descargar hoy desde SAP)."
+            )
+            check_sap_inputs_freshness()
 
     def _step_referencias(self) -> None:
         from itacamba_reportes.inputs.referencias.pipeline import run_pipeline as run_ref
@@ -579,10 +594,35 @@ class BotBridge:
             kwargs["incluir_hasta"] = incluir_hasta
         export_all_reports_parallel(**kwargs)
 
+    def _abort_hung_sap_if_needed(self) -> bool:
+        with self._sap_state_lock:
+            sap_active = bool(self._sap_download_running or self._sap_op_lock.locked())
+        if not sap_active:
+            return False
+        logger.warning("Detención solicitada con descarga SAP activa; finalizando procesos SAP para liberar bloqueo...")
+
+        def _kill_sap_bg() -> None:
+            try:
+                from itacamba_reportes.sap.session import SapSessionManager
+                SapSessionManager().kill_sap_processes()
+            except Exception as exc:
+                logger.warning("No se pudo finalizar SAP tras solicitud de detención: %s", exc)
+
+        threading.Thread(target=_kill_sap_bg, daemon=True, name="SapAbortKiller").start()
+        return True
+
     def stop_pipeline(self) -> dict[str, Any]:
         # Solicita la detención de la corrida actual.
         self._stop_requested = True
-        return {"status": "stopping", "message": "Solicitud de detención enviada"}
+        aborted_sap = self._abort_hung_sap_if_needed()
+        return {
+            "status": "stopping",
+            "message": (
+                "Solicitud de detención enviada; cerrando sesión SAP bloqueada..."
+                if aborted_sap
+                else "Solicitud de detención enviada"
+            ),
+        }
 
     def toggle_scheduler(self, active: bool) -> dict[str, Any]:
         # Compatibilidad con el control anterior: ahora inicia o detiene el cronograma real.
@@ -1047,108 +1087,112 @@ class BotBridge:
         last_run_status: str | None = None
         last_error: str | None = None
 
+        from itacamba_reportes.core.power import prevent_windows_sleep
+
         try:
-            while not self._schedule_stop.is_set():
-                now = datetime.now()
-                while next_index < len(jobs) and jobs[next_index]["run_at"] <= now:
-                    due_job = jobs[next_index]
-                    next_index += 1
-                    lag_seconds = (now - due_job["run_at"]).total_seconds()
-                    if lag_seconds > 3600 and (
-                        pending or (next_index < len(jobs) and jobs[next_index]["run_at"] <= now)
-                    ):
-                        logger.warning(
-                            "Omitiendo ejecución atrasada >60 min (%s %s) para coalescer tras suspensión.",
-                            due_job["fecha"],
-                            due_job["hora"],
-                        )
-                        skipped_stale += 1
-                        continue
-                    pending.append(due_job)
-
-                with self._execution_lock:
-                    exec_running = bool(self._is_running)
-                    had_err = bool(self._execution_state.get("has_error"))
-                    err_msg = self._execution_state.get("error_message")
-
-                if current_job is not None and not exec_running:
-                    last_run_at = f'{current_job["fecha"]} {current_job["hora"]}'
-                    last_run_status = "error" if had_err else "ok"
-                    last_error = str(err_msg) if had_err and err_msg else None
-                    if had_err:
-                        failed_runs += 1
-                    logger.info(
-                        "Ejecución programada del %s (%s) finalizada (%s). Quedan pendientes: %d.",
-                        current_job["fecha"],
-                        current_job["hora"],
-                        last_run_status.upper(),
-                        len(pending) + (len(jobs) - next_index),
-                    )
-                    current_job = None
-
-                if current_job is None and pending and not exec_running:
-                    candidate = pending.pop(0)
-                    result = self.start_pipeline(candidate["params"])
-                    if result.get("status") == "started":
-                        current_job = candidate
-                        exec_running = True
-                        logger.info(
-                            "Iniciando ejecución programada: %s a las %s (%s).",
-                            candidate["fecha"],
-                            candidate["hora"],
-                            candidate["tipo"],
-                        )
-                    elif result.get("status") == "busy":
-                        pending.insert(0, candidate)
-                    else:
-                        msg_err = result.get("message", "error desconocido")
-                        failed_runs += 1
-                        last_run_at = f'{candidate["fecha"]} {candidate["hora"]}'
-                        last_run_status = "error"
-                        last_error = str(msg_err)
-                        logger.error(
-                            "No se pudo iniciar la ejecución programada del %s: %s",
-                            candidate["fecha"],
-                            msg_err,
-                        )
-                        try:
-                            from itacamba_reportes.core.notifications import notify_error_alert_from_env
-                            notify_error_alert_from_env(
-                                stage=f"Programador ({candidate['fecha']} {candidate['hora']})",
-                                error_message=str(msg_err),
-                                profile_name=schedule_name,
+            logger.info("Modo anti-suspensión Windows activado mientras el programador está en marcha.")
+            with prevent_windows_sleep(keep_display=False):
+                while not self._schedule_stop.is_set():
+                    now = datetime.now()
+                    while next_index < len(jobs) and jobs[next_index]["run_at"] <= now:
+                        due_job = jobs[next_index]
+                        next_index += 1
+                        lag_seconds = (now - due_job["run_at"]).total_seconds()
+                        if lag_seconds > 3600 and (
+                            pending or (next_index < len(jobs) and jobs[next_index]["run_at"] <= now)
+                        ):
+                            logger.warning(
+                                "Omitiendo ejecución atrasada >60 min (%s %s) para coalescer tras suspensión.",
+                                due_job["fecha"],
+                                due_job["hora"],
                             )
-                        except Exception as mail_exc:
-                            logger.warning("No se pudo despachar alerta del programador por Webhook: %s", mail_exc)
+                            skipped_stale += 1
+                            continue
+                        pending.append(due_job)
 
-                next_job = pending[0] if pending else (jobs[next_index] if next_index < len(jobs) else None)
-                remaining = len(pending) + (len(jobs) - next_index) + (1 if current_job is not None else 0)
-                with self._schedule_lock:
-                    self._schedule_status.update({
-                        "active": True,
-                        "next_run": (
-                            next_job["run_at"].strftime("%Y-%m-%d %H:%M:%S" if next_job["run_at"].second else "%Y-%m-%d %H:%M")
-                            if next_job else None
-                        ),
-                        "current_run": (
-                            f'{current_job["fecha"]} {current_job["hora"]}'
-                            if current_job is not None
-                            else None
-                        ),
-                        "last_run_at": last_run_at,
-                        "last_run_status": last_run_status,
-                        "last_error": last_error,
-                        "pending": remaining,
-                        "completed": max(0, len(jobs) - remaining - skipped_stale),
-                        "failed": failed_runs,
-                        "skipped": base_skipped + skipped_stale,
-                        "total": len(jobs),
-                        "message": "Cronograma en marcha",
-                    })
+                    with self._execution_lock:
+                        exec_running = bool(self._is_running)
+                        had_err = bool(self._execution_state.get("has_error"))
+                        err_msg = self._execution_state.get("error_message")
 
-                if current_job is None and not pending and next_index >= len(jobs) and not exec_running:
-                    break
-                self._schedule_stop.wait(0.5)
+                    if current_job is not None and not exec_running:
+                        last_run_at = f'{current_job["fecha"]} {current_job["hora"]}'
+                        last_run_status = "error" if had_err else "ok"
+                        last_error = str(err_msg) if had_err and err_msg else None
+                        if had_err:
+                            failed_runs += 1
+                        logger.info(
+                            "Ejecución programada del %s (%s) finalizada (%s). Quedan pendientes: %d.",
+                            current_job["fecha"],
+                            current_job["hora"],
+                            last_run_status.upper(),
+                            len(pending) + (len(jobs) - next_index),
+                        )
+                        current_job = None
+
+                    if current_job is None and pending and not exec_running:
+                        candidate = pending.pop(0)
+                        result = self.start_pipeline(candidate["params"])
+                        if result.get("status") == "started":
+                            current_job = candidate
+                            exec_running = True
+                            logger.info(
+                                "Iniciando ejecución programada: %s a las %s (%s).",
+                                candidate["fecha"],
+                                candidate["hora"],
+                                candidate["tipo"],
+                            )
+                        elif result.get("status") == "busy":
+                            pending.insert(0, candidate)
+                        else:
+                            msg_err = result.get("message", "error desconocido")
+                            failed_runs += 1
+                            last_run_at = f'{candidate["fecha"]} {candidate["hora"]}'
+                            last_run_status = "error"
+                            last_error = str(msg_err)
+                            logger.error(
+                                "No se pudo iniciar la ejecución programada del %s: %s",
+                                candidate["fecha"],
+                                msg_err,
+                            )
+                            try:
+                                from itacamba_reportes.core.notifications import notify_error_alert_from_env
+                                notify_error_alert_from_env(
+                                    stage=f"Programador ({candidate['fecha']} {candidate['hora']})",
+                                    error_message=str(msg_err),
+                                    profile_name=schedule_name,
+                                )
+                            except Exception as mail_exc:
+                                logger.warning("No se pudo despachar alerta del programador por Webhook: %s", mail_exc)
+
+                    next_job = pending[0] if pending else (jobs[next_index] if next_index < len(jobs) else None)
+                    remaining = len(pending) + (len(jobs) - next_index) + (1 if current_job is not None else 0)
+                    with self._schedule_lock:
+                        self._schedule_status.update({
+                            "active": True,
+                            "next_run": (
+                                next_job["run_at"].strftime("%Y-%m-%d %H:%M:%S" if next_job["run_at"].second else "%Y-%m-%d %H:%M")
+                                if next_job else None
+                            ),
+                            "current_run": (
+                                f'{current_job["fecha"]} {current_job["hora"]}'
+                                if current_job is not None
+                                else None
+                            ),
+                            "last_run_at": last_run_at,
+                            "last_run_status": last_run_status,
+                            "last_error": last_error,
+                            "pending": remaining,
+                            "completed": max(0, len(jobs) - remaining - skipped_stale),
+                            "failed": failed_runs,
+                            "skipped": base_skipped + skipped_stale,
+                            "total": len(jobs),
+                            "message": "Cronograma en marcha",
+                        })
+
+                    if current_job is None and not pending and next_index >= len(jobs) and not exec_running:
+                        break
+                    self._schedule_stop.wait(0.5)
         finally:
             stopped = self._schedule_stop.is_set()
             with self._execution_lock:
@@ -1181,6 +1225,7 @@ class BotBridge:
             logger.info(self._schedule_status["message"])
 
     def stop_schedule(self) -> dict[str, Any]:
+        should_abort_sap = False
         with self._schedule_lock:
             if not self._scheduler_active:
                 return {"status": "ok", "active": False, **self.get_schedule_status(), "message": "El cronograma ya está detenido."}
@@ -1190,6 +1235,9 @@ class BotBridge:
             self._schedule_stop.set()
             if self._is_running:
                 self._stop_requested = True
+                should_abort_sap = True
+        if should_abort_sap:
+            self._abort_hung_sap_if_needed()
         logger.info("Solicitud de detención del cronograma recibida.")
         return {
             "status": "ok",
@@ -2508,6 +2556,12 @@ class BotBridge:
                 "VENTAS_EXCEL_ANIOS_ATRAS",
                 "Años hacia atrás incluidos en VENTAS.xlsx de control (1 = año actual + anterior, 0 = año actual, all = todo)",
                 "rutas",
+                False,
+            ),
+            (
+                "SAP_F8_TIMEOUT_SECONDS",
+                "Timeout máximo (segundos) esperando respuesta F8 de SAP antes de cancelar y alertar (defecto: 360)",
+                "sap",
                 False,
             ),
             (

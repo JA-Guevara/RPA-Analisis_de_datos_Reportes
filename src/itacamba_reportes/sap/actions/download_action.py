@@ -26,13 +26,26 @@ def _wait_for_alv_after_f8(
     session_manager: SapSessionManager,
     sel: SelectoresSAP,
     transaction: str,
-    timeout: float = 240.0,
+    timeout: float = 360.0,
 ) -> None:
-    logger.info("Esperando respuesta de %s en SAP tras F8...", transaction)
-    elapsed = 0.0
-    step = 0.5
+    logger.info("Esperando respuesta de %s en SAP tras F8 (timeout=%.0fs)...", transaction, float(timeout))
+    timeout_s = max(0.05, float(timeout))
+    wall_deadline = time.time() + timeout_s
+    mono_deadline = time.monotonic() + timeout_s
+    step = min(0.5, max(0.01, timeout_s / 10.0))
+    consecutive_session_errors = 0
     no_data_tokens = ("no se han seleccionado datos", "no data selected", "no items selected", "sin datos")
-    while elapsed < timeout:
+    while time.monotonic() < mono_deadline and time.time() < wall_deadline:
+        try:
+            _ = getattr(session_manager.session, "Info", None)
+            consecutive_session_errors = 0
+        except Exception as exc:
+            consecutive_session_errors += 1
+            if consecutive_session_errors >= 6:
+                raise SapExportError(
+                    f"Se perdió la conexión con la sesión SAP ejecutando {transaction} tras F8: {exc}"
+                ) from exc
+
         msg = session_manager.get_status_message()
         if isinstance(msg, tuple) and len(msg) == 2:
             msg_type, msg_text = msg
@@ -46,10 +59,9 @@ def _wait_for_alv_after_f8(
             return
 
         time.sleep(step)
-        elapsed += step
 
     raise SapExportError(
-        f"Tiempo de espera agotado ({timeout:.0f}s) esperando respuesta ALV en {transaction} tras ejecutar F8."
+        f"Tiempo de espera agotado ({timeout_s:.0f}s) esperando respuesta ALV en {transaction} tras ejecutar F8."
     )
 
 
@@ -491,12 +503,16 @@ def execute_download_report(
     session_manager: SapSessionManager,
     config: SapDownloadConfig,
     selectors: SelectoresSAP | None = None,
+    f8_timeout: float | None = None,
 ) -> Path:
+    from itacamba_reportes.core.settings import EnvConfig
+
     sel = selectors or SELECTORES_SAP
+    wait_timeout = float(f8_timeout if f8_timeout is not None else EnvConfig.SAP_F8_TIMEOUT_SECONDS)
     _prepare_report_selection_screen(session_manager, config, sel)
     logger.info("Ejecutando reporte en SAP con F8...")
     session_manager.press_button(sel.barra.btn_execute_f8)
-    _wait_for_alv_after_f8(session_manager, sel, config.transaction, timeout=240.0)
+    _wait_for_alv_after_f8(session_manager, sel, config.transaction, timeout=wait_timeout)
     return _export_ready_alv(session_manager, config, sel, return_to_menu=True)
 
 
@@ -508,6 +524,7 @@ def _run_f8_in_session_thread(
     errors: dict[str, Exception],
     key: str,
     fallback_mgr: SapSessionManager | None = None,
+    wait_timeout: float = 360.0,
 ) -> None:
     com_init = False
     try:
@@ -538,7 +555,7 @@ def _run_f8_in_session_thread(
 
         logger.info("Ejecutando %s en paralelo (sesión SAP #%d -> F8)...", transaction, session_index)
         thread_mgr.press_button(sel.barra.btn_execute_f8)
-        _wait_for_alv_after_f8(thread_mgr, sel, transaction, timeout=240.0)
+        _wait_for_alv_after_f8(thread_mgr, sel, transaction, timeout=wait_timeout)
         logger.info("ALV listo en paralelo para %s (sesión SAP #%d).", transaction, session_index)
     except Exception as exc:
         errors[key] = exc
@@ -562,13 +579,16 @@ def execute_download_all_sap(
     date_to_query: str | None = None,
     close_at_end: bool = True,
     parallel_sessions: bool = True,
+    f8_timeout_seconds: float | None = None,
 ) -> dict[str, Path]:
     from itacamba_reportes.core.settings import EnvConfig
     from itacamba_reportes.sap.config import CONFIG_GD20, CONFIG_QUERY
 
     mgr = session_manager or SapSessionManager()
     sel = SELECTORES_SAP
-    logger.info("Iniciando ciclo unificado de descargas SAP (GD20 y Query)...")
+    f8_timeout = float(f8_timeout_seconds if f8_timeout_seconds is not None else EnvConfig.SAP_F8_TIMEOUT_SECONDS)
+    cycle_started_at = time.time()
+    logger.info("Iniciando ciclo unificado de descargas SAP (GD20 y Query; timeout F8=%.0fs)...", f8_timeout)
 
     if target_dir is not None:
         gd20_dir = Path(target_dir)
@@ -621,27 +641,43 @@ def execute_download_all_sap(
             t_gd20 = threading.Thread(
                 target=_run_f8_in_session_thread,
                 args=(mgr.connection_index, mgr.session_index, cfg_gd20.transaction, sel, errors, "gd20", mgr),
+                kwargs={"wait_timeout": f8_timeout},
+                daemon=True,
                 name="SapF8-GD20",
             )
             t_query = threading.Thread(
                 target=_run_f8_in_session_thread,
                 args=(mgr_query.connection_index, mgr_query.session_index, cfg_query.transaction, sel, errors, "query", mgr_query),
+                kwargs={"wait_timeout": f8_timeout},
+                daemon=True,
                 name="SapF8-QUERY",
             )
             t_gd20.start()
             t_query.start()
 
             # Exportar GD20 apenas termine su F8 (~2s) mientras ZVCSD381 sigue calculando en SAP
-            t_gd20.join()
+            t_gd20.join(timeout=f8_timeout)
+            if t_gd20.is_alive():
+                logger.error("TIMEOUT en ejecución paralela SAP (GD20 superó %.0fs en F8). Cerrando SAP...", f8_timeout)
+                mgr.kill_sap_processes()
+                raise SapExportError(
+                    f"Tiempo de espera agotado ({f8_timeout:.0f}s) ejecutando GD20 en SAP (F8); sesión SAP terminada."
+                )
             if "gd20" in errors:
-                t_query.join()
+                t_query.join(timeout=5.0)
                 raise SapExportError(f"Error en ejecución paralela SAP (gd20): {errors['gd20']}") from errors["gd20"]
 
             logger.info("--> [1/2] Exportando ALV de GD20 (sesión #%d) mientras Query sigue ejecutándose...", mgr.session_index)
             results["gd20"] = _export_ready_alv(mgr, cfg_gd20, sel, return_to_menu=True)
             logger.info("[OK] GD20 descargado exitosamente: %s", results["gd20"])
 
-            t_query.join()
+            t_query.join(timeout=f8_timeout)
+            if t_query.is_alive():
+                logger.error("TIMEOUT en ejecución paralela SAP (ZVCSD381 superó %.0fs en F8). Cerrando SAP...", f8_timeout)
+                mgr.kill_sap_processes()
+                raise SapExportError(
+                    f"Tiempo de espera agotado ({f8_timeout:.0f}s) ejecutando ZVCSD381 en SAP (F8); sesión SAP terminada."
+                )
             if "query" in errors:
                 raise SapExportError(f"Error en ejecución paralela SAP (query): {errors['query']}") from errors["query"]
 
@@ -657,11 +693,11 @@ def execute_download_all_sap(
                 cfg_gd20.period_low,
                 cfg_gd20.period_high,
             )
-            results["gd20"] = execute_download_report(mgr, cfg_gd20, sel)
+            results["gd20"] = execute_download_report(mgr, cfg_gd20, sel, f8_timeout=f8_timeout)
             logger.info("[OK] GD20 descargado exitosamente: %s", results["gd20"])
 
             logger.info("--> [2/2] Ejecutando descarga Query ZVCSD381 (Rango: %s a %s)...", cfg_query.date_from, cfg_query.date_to)
-            results["query"] = execute_download_report(mgr, cfg_query, sel)
+            results["query"] = execute_download_report(mgr, cfg_query, sel, f8_timeout=f8_timeout)
             logger.info("[OK] Query ZVCSD381 descargado exitosamente: %s", results["query"])
 
     finally:
@@ -676,5 +712,19 @@ def execute_download_all_sap(
             mgr.refresh_session()
         # 4. Cierre en 2 niveles si se solicita (o retorno limpio a Easy Access)
         finalize_sap_session(mgr, close_at_end=close_at_end)
+
+    for key_name, expected_label in (("gd20", "GD20.xlsx"), ("query", "QUERY.xlsx")):
+        file_out = results.get(key_name)
+        if file_out is None:
+            raise SapExportError(f"Descarga SAP incompleta: falta '{expected_label}'.")
+        p_out = Path(file_out)
+        if p_out.exists():
+            st = p_out.stat()
+            if st.st_size <= 0:
+                raise SapExportError(f"Archivo descargado desde SAP está vacío: '{p_out.name}'.")
+            if st.st_mtime < (cycle_started_at - 5.0):
+                raise SapExportError(
+                    f"Archivo '{p_out.name}' no se actualizó en esta corrida SAP (última modificación previa al inicio del ciclo)."
+                )
 
     return results

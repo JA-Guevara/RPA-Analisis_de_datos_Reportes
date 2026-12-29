@@ -16,9 +16,82 @@ from itacamba_reportes.core.audit.period_control import (
 )
 from itacamba_reportes.core.db.connection import get_engine, set_engine
 from itacamba_reportes.core.db.schema import ensure_schema_current
+from itacamba_reportes.core.power import prevent_windows_sleep
 from itacamba_reportes.core.settings import EnvConfig
 
 logger = logging.getLogger(__name__)
+
+
+def check_sap_inputs_freshness() -> dict[str, Any]:
+    from itacamba_reportes.core.io.reader import FastExcelReader
+    from itacamba_reportes.inputs.gd20.ingest import GD20_SPEC
+    from itacamba_reportes.inputs.query.ingest import QUERY_SPEC
+
+    info: dict[str, Any] = {
+        "gd20": None,
+        "query": None,
+        "date_mismatch": False,
+        "stale": False,
+    }
+    today = date.today()
+
+    for key, spec, path_getter in (
+        ("gd20", GD20_SPEC, EnvConfig.require_gd20_path),
+        ("query", QUERY_SPEC, EnvConfig.require_query_path),
+    ):
+        try:
+            resolved = FastExcelReader(spec, path_getter()).resolve_path()
+            st = resolved.stat()
+            mod_dt = datetime.fromtimestamp(st.st_mtime)
+            info[key] = {
+                "path": str(resolved),
+                "name": resolved.name,
+                "modified": mod_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "date": mod_dt.date().isoformat(),
+                "size": int(st.st_size),
+            }
+            if mod_dt.date() < today:
+                info["stale"] = True
+        except Exception as exc:
+            logger.debug("No se pudo inspeccionar frescura de insumo local %s: %s", key, exc)
+
+    gd = info["gd20"]
+    qr = info["query"]
+    if gd and qr:
+        logger.info(
+            "Insumos SAP locales detectados: %s (mod. %s) | %s (mod. %s)",
+            gd["name"],
+            gd["modified"],
+            qr["name"],
+            qr["modified"],
+        )
+        if gd["date"] != qr["date"]:
+            info["date_mismatch"] = True
+            logger.warning(
+                "DESFASE DE INSUMOS SAP LOCALES: %s (%s) y %s (%s) son de días distintos. "
+                "Activa la descarga SAP (--con-sap o 'Descargar insumos desde SAP') para evitar cruzar ventas de un día con despachos de otro.",
+                gd["name"],
+                gd["modified"],
+                qr["name"],
+                qr["modified"],
+            )
+    elif gd or qr:
+        present = gd or qr
+        missing_lbl = "QUERY.xlsx" if gd else "GD20.xlsx"
+        logger.warning(
+            "Solo se encontró %s (mod. %s) localmente; falta %s.",
+            present["name"],
+            present["modified"],
+            missing_lbl,
+        )
+
+    if info["stale"]:
+        logger.warning(
+            "Al menos un insumo SAP local (GD20/QUERY) tiene fecha anterior a hoy (%s). "
+            "Si esperabas datos frescos del día, ejecuta con descarga SAP habilitada.",
+            today.isoformat(),
+        )
+    return info
 
 
 def verify_db_connection_and_schema() -> None:
@@ -289,7 +362,7 @@ def run_elt_cycle(
 ) -> bool:
     reset_pending_historial_export()
     finalized_transitions = False
-    with pipeline_cycle_lock(), cycle_period_coordination():
+    with prevent_windows_sleep(keep_display=True), pipeline_cycle_lock(), cycle_period_coordination():
         for step_num, step_name, step_fn in steps:
             if should_stop is not None and should_stop():
                 logger.warning("Ejecución cancelada antes de iniciar el paso %d (%s)", step_num, step_name)

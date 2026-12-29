@@ -4000,7 +4000,7 @@ class TestEltPipeline(unittest.TestCase):
                  patch.object(mgr_p1, "close_session_window") as m_close_child, \
                  patch("itacamba_reportes.sap.actions.download_action.finalize_sap_session") as m_fin, \
                  patch("itacamba_reportes.sap.actions.download_action._prepare_report_selection_screen", side_effect=lambda m, cfg, s: prep_calls.append(cfg.transaction)), \
-                 patch("itacamba_reportes.sap.actions.download_action._run_f8_in_session_thread", side_effect=lambda ci, si, tx, s, errs, k, fm=None: f8_calls.append(f"{k}:{si}")), \
+                 patch("itacamba_reportes.sap.actions.download_action._run_f8_in_session_thread", side_effect=lambda ci, si, tx, s, errs, k, fm=None, wait_timeout=360.0: f8_calls.append(f"{k}:{si}")), \
                  patch("itacamba_reportes.sap.actions.download_action._export_ready_alv", side_effect=lambda m, cfg, s, return_to_menu=True: (exp_calls.append(cfg.transaction), out_dir / cfg.export_filename)[1]):
                 res = execute_download_all_sap(mgr_p0, target_dir=out_dir, close_at_end=False)
 
@@ -4011,6 +4011,118 @@ class TestEltPipeline(unittest.TestCase):
         self.assertEqual(res["query"].name, "QUERY.xlsx")
         m_close_child.assert_called_once()
         m_fin.assert_called_once_with(mgr_p0, close_at_end=False)
+
+    def test_windows_keep_awake_sap_f8_hard_timeout_and_freshness_mismatch(self):
+        import threading
+        import time
+        from itacamba_reportes.core import power as power_mod
+        from itacamba_reportes.core.orchestrator import check_sap_inputs_freshness
+        from itacamba_reportes.core.settings import EnvConfig
+        from itacamba_reportes.sap.actions.download_action import _wait_for_alv_after_f8, execute_download_all_sap
+        from itacamba_reportes.sap.exceptions import SapExportError
+        from itacamba_reportes.sap.selectors import SELECTORES_SAP
+        from itacamba_reportes.sap.session import SapSessionManager
+        from itacamba_reportes.ui.bridge import BotBridge
+
+        # 1. prevent_windows_sleep ref-counting (system + nested display)
+        recorded_flags: list[int] = []
+        fake_kernel32 = SimpleNamespace(SetThreadExecutionState=lambda f: (recorded_flags.append(f), 1)[1])
+        fake_ctypes = SimpleNamespace(windll=SimpleNamespace(kernel32=fake_kernel32))
+        with patch.object(power_mod, "ctypes", fake_ctypes), \
+             patch.object(power_mod.sys, "platform", "win32"):
+            with power_mod.prevent_windows_sleep(keep_display=False):
+                with power_mod.prevent_windows_sleep(keep_display=True):
+                    pass
+        self.assertEqual(recorded_flags, [
+            power_mod.ES_CONTINUOUS | power_mod.ES_SYSTEM_REQUIRED,
+            power_mod.ES_CONTINUOUS | power_mod.ES_SYSTEM_REQUIRED | power_mod.ES_DISPLAY_REQUIRED,
+            power_mod.ES_CONTINUOUS | power_mod.ES_SYSTEM_REQUIRED,
+            power_mod.ES_CONTINUOUS,
+        ])
+
+        # 2. Timeout duro en t_query.join() mata SAP y lanza SapExportError sin colgarse
+        release_hung = threading.Event()
+        mgr_p0 = SapSessionManager(connection_index=0, session_index=0)
+        mgr_p1 = SapSessionManager(connection_index=0, session_index=1)
+        mgr_p0._session = MagicMock()
+        mgr_p1._session = MagicMock()
+
+        def _fake_f8(ci, si, tx, s, errs, k, fm=None, wait_timeout=360.0):
+            if k == "query":
+                release_hung.wait(timeout=5.0)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                with patch.object(mgr_p0, "ensure_connected_and_ready"), \
+                     patch.object(mgr_p0, "create_child_session", return_value=mgr_p1), \
+                     patch.object(mgr_p0, "kill_sap_processes") as m_kill, \
+                     patch.object(mgr_p1, "close_session_window"), \
+                     patch("itacamba_reportes.sap.actions.download_action.finalize_sap_session"), \
+                     patch("itacamba_reportes.sap.actions.download_action._prepare_report_selection_screen"), \
+                     patch("itacamba_reportes.sap.actions.download_action._run_f8_in_session_thread", side_effect=_fake_f8), \
+                     patch("itacamba_reportes.sap.actions.download_action._export_ready_alv", return_value=out_dir / "GD20.xlsx"):
+                    with self.assertRaises(SapExportError) as ctx:
+                        execute_download_all_sap(mgr_p0, target_dir=out_dir, close_at_end=False, f8_timeout_seconds=0.1)
+                self.assertIn("Tiempo de espera agotado", str(ctx.exception))
+                self.assertIn("ZVCSD381", str(ctx.exception))
+                m_kill.assert_called_once()
+        finally:
+            release_hung.set()
+
+        # 3. _wait_for_alv_after_f8 aborta rápido tras 6 fallos consecutivos de sesión COM
+        class _DeadSessionMgr:
+            @property
+            def session(self):
+                raise RuntimeError("RPC server unavailable")
+            def get_status_message(self):
+                return ("", "")
+            def element_exists(self, _sel, timeout=0.0):
+                return False
+
+        with patch("itacamba_reportes.sap.actions.download_action.time.sleep", return_value=None):
+            with self.assertRaises(SapExportError) as ctx_dead:
+                _wait_for_alv_after_f8(_DeadSessionMgr(), SELECTORES_SAP, "ZVCSD381", timeout=60.0)
+        self.assertIn("perdió la conexión", str(ctx_dead.exception))
+
+        # 4. check_sap_inputs_freshness detecta desfase entre fecha de GD20 y QUERY locales
+        with tempfile.TemporaryDirectory() as tmp:
+            din = Path(tmp)
+            gd_file = din / "GD20.xlsx"
+            qr_file = din / "QUERY.xlsx"
+            gd_file.write_bytes(b"gd")
+            qr_file.write_bytes(b"qr")
+            now_ts = time.time()
+            yesterday_ts = now_ts - 86400
+            os.utime(gd_file, (now_ts, now_ts))
+            os.utime(qr_file, (yesterday_ts, yesterday_ts))
+
+            orig_gd = EnvConfig.IN_GD20_PATH
+            orig_qr = EnvConfig.IN_QUERY_PATH
+            try:
+                EnvConfig.IN_GD20_PATH = gd_file
+                EnvConfig.IN_QUERY_PATH = qr_file
+                with self.assertLogs("itacamba_reportes.core.orchestrator", level="WARNING") as cm:
+                    fresh = check_sap_inputs_freshness()
+                self.assertTrue(fresh["date_mismatch"])
+                self.assertTrue(fresh["stale"])
+                self.assertTrue(any("DESFASE DE INSUMOS SAP LOCALES" in m for m in cm.output))
+            finally:
+                EnvConfig.IN_GD20_PATH = orig_gd
+                EnvConfig.IN_QUERY_PATH = orig_qr
+
+        # 5. BotBridge.stop_pipeline() desbloquea descarga SAP colgada llamando kill_sap_processes()
+        bridge = BotBridge()
+        killed_evt = threading.Event()
+        with bridge._sap_op_lock:
+            with patch(
+                "itacamba_reportes.sap.session.SapSessionManager.kill_sap_processes",
+                side_effect=lambda *a, **k: killed_evt.set(),
+            ):
+                stop_res = bridge.stop_pipeline()
+                self.assertEqual(stop_res["status"], "stopping")
+                self.assertIn("SAP", stop_res["message"])
+                self.assertTrue(killed_evt.wait(timeout=2.0))
 
 
 if __name__ == "__main__":

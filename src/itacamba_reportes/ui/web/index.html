@@ -2360,7 +2360,7 @@ document.addEventListener('alpine:init', () => {
     ultimoSapDownloadId: 0,
     validandoConfig: false,
     validacionConfig: null,
-    descargarSapAntes: false,
+    descargarSapAntes: true,
     ultimaCorrida: null,
     sondeo: null,
     logs: [],
@@ -2383,7 +2383,7 @@ document.addEventListener('alpine:init', () => {
         ] },
       { clave: 'PATH_REPORTES_SALIDA', titulo: 'Reportes Mensuales Generados', ayuda: 'Entrega final del mes en curso e histórico.', vigenciaDias: 1,
         esperados: [
-          { patron: 'VENTAS', origen: 'Hojas VENTAS BI y DESPACHOS BI del mes', claveRuta: 'PATH_OUT_VENTAS', exactStem: true },
+          { patron: 'VENTAS', origen: 'Hojas VENTAS y DESPACHOS (ventana móvil)', claveRuta: 'PATH_OUT_VENTAS', exactStem: true },
           { patron: 'DESPACHO_MES', origen: 'Resumen mensual + proyección', claveRuta: 'PATH_OUT_DESPACHO_MES' },
         ] },
     ],
@@ -2486,7 +2486,7 @@ document.addEventListener('alpine:init', () => {
               horaFinVentana: p.horaFinVentana || '18:00',
               incluirHoy: p.incluirHoy !== undefined ? !!p.incluirHoy : p.modo === 'cierre',
               cerrarMes: !!p.cerrarMes,
-              descargarSap: p.descargarSap !== undefined ? !!p.descargarSap : (p.frecuencia !== 'manual'),
+              descargarSap: p.descargarSap !== undefined ? !!p.descargarSap : true,
               periodoDatos: p.periodoDatos || (p.modo === 'rango' ? 'rango' : (p.modo === 'cierre' ? 'mes_anterior' : 'mes_actual')),
               mesEjecucion: p.mesEjecucion || (p.fechaHasta || hoyISO()).slice(0, 7),
               diasMes: Array.isArray(p.diasMes) ? p.diasMes : null,
@@ -2528,7 +2528,7 @@ document.addEventListener('alpine:init', () => {
       if (!this.yaCargoInicial) {
         const activo = this.configuracionActiva();
         this.descargarSapAntes = activo && activo.id
-          ? (activo.descargarSap !== undefined ? !!activo.descargarSap : (activo.frecuencia !== 'manual'))
+          ? (activo.descargarSap !== undefined ? !!activo.descargarSap : true)
           : true;
         this.yaCargoInicial = true;
       }
@@ -3087,7 +3087,7 @@ document.addEventListener('alpine:init', () => {
         || this.crearCalendarioDesdePerfil(c);
       this.calendario = this.clonarCalendario(this.normalizarCalendario(storedCalendar, c));
       this.calendariosPerfiles[this.perfilCalendarioActivoId] = this.clonarCalendario(this.calendario);
-      this.descargarSapAntes = c.descargarSap !== undefined ? !!c.descargarSap : (c.frecuencia !== 'manual');
+      this.descargarSapAntes = c.descargarSap !== undefined ? !!c.descargarSap : true;
       try { localStorage.setItem('perfilEjecucionId', String(c.id)); } catch (e) {}
       return c;
     },

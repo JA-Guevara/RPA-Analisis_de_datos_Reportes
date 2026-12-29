@@ -11,6 +11,7 @@ if src_path not in sys.path:
 
 from itacamba_reportes.core.db.schema import ensure_schema_current, upgrade_db
 from itacamba_reportes.core.orchestrator import (
+    check_sap_inputs_freshness,
     download_all_sap_inputs,
     resolve_effective_target_month,
     resolve_reference_date,
@@ -255,6 +256,9 @@ def run_all(
     steps: list[tuple[int, str, object]] = []
     if download_sap:
         steps.append((1, "Verificación SQL y Descarga SAP", _step1_db_and_sap))
+    else:
+        logger.info("Ejecutando run-all SIN descarga SAP (agrega --con-sap para descargar GD20 y QUERY desde SAP).")
+        check_sap_inputs_freshness()
     steps.extend([
         (2, "REFERENCIAS y PROYECCIÓN", _step2_fixed),
         (3, "CARTERA", _step3_cartera),

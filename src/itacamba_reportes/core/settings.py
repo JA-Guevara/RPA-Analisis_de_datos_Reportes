@@ -73,6 +73,7 @@ _SYNCED_ENV_KEYS: tuple[str, ...] = (
     "PROYECCION_MES",
     "VENTAS_EXCEL_ANIOS_ATRAS",
     "EXPORT_HISTORIAL_AUTOMATICO",
+    "SAP_F8_TIMEOUT_SECONDS",
 )
 
 
@@ -172,6 +173,7 @@ class EnvConfig:
     PROYECCION_MES: str | None = _get_env("PROYECCION_MES")
     VENTAS_EXCEL_ANIOS_ATRAS: int | None = _get_optional_nonneg_int("VENTAS_EXCEL_ANIOS_ATRAS", default=1)
     EXPORT_HISTORIAL_AUTOMATICO: bool = _get_bool("EXPORT_HISTORIAL_AUTOMATICO", default="false")
+    SAP_F8_TIMEOUT_SECONDS: int = max(30, int(_get_env("SAP_F8_TIMEOUT_SECONDS", default=360, cast=int) or 360))
 
     @classmethod
     def _require_path_with_fallback(
@@ -347,3 +349,4 @@ class EnvConfig:
         cls.PROYECCION_MES = _get_env("PROYECCION_MES")
         cls.VENTAS_EXCEL_ANIOS_ATRAS = _get_optional_nonneg_int("VENTAS_EXCEL_ANIOS_ATRAS", default=1)
         cls.EXPORT_HISTORIAL_AUTOMATICO = _get_bool("EXPORT_HISTORIAL_AUTOMATICO", default="false")
+        cls.SAP_F8_TIMEOUT_SECONDS = max(30, int(_get_env("SAP_F8_TIMEOUT_SECONDS", default=360, cast=int) or 360))
