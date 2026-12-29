@@ -34,7 +34,6 @@ SEPARATED_ROUTE_KEYS: tuple[str, ...] = (
 
 _SYNCED_ENV_KEYS: tuple[str, ...] = (
     *SEPARATED_ROUTE_KEYS,
-    "PATH_OUT_TABLAS_INFORME",
     "PATH_INSUMOS_FIJOS",
     "PATH_INSUMOS_DINAMICOS",
     "PATH_REPORTES_SALIDA",
@@ -129,7 +128,6 @@ class EnvConfig:
     HISTORIAL_VENTAS_PATH: Path | None = _resolve_env_path("PATH_HISTORIAL_VENTAS")
     OUT_VENTAS_PATH: Path | None = _resolve_env_path("PATH_OUT_VENTAS")
     OUT_DESPACHO_MES_PATH: Path | None = _resolve_env_path("PATH_OUT_DESPACHO_MES")
-    OUT_TABLAS_INFORME_PATH: Path | None = _resolve_env_path("PATH_OUT_TABLAS_INFORME")
 
     # Respaldo opcional si un entorno aun usa las 3 carpetas generales en .env
     DATA_PATH: Path | None = None
@@ -261,19 +259,6 @@ class EnvConfig:
         return cls._split_target_dir_and_name(cfg, "DESPACHO_MES.xlsx")
 
     @classmethod
-    def require_out_tablas_informe_target(cls) -> tuple[Path, str]:
-        if cls.OUT_TABLAS_INFORME_PATH is not None:
-            return cls._split_target_dir_and_name(cls.OUT_TABLAS_INFORME_PATH, "TABLAS_INFORME_BOT.xlsx")
-        if cls.OUT_DESPACHO_MES_PATH is not None:
-            base_dir, _ = cls._split_target_dir_and_name(cls.OUT_DESPACHO_MES_PATH, "DESPACHO_MES.xlsx")
-            return base_dir, "TABLAS_INFORME_BOT.xlsx"
-        if cls.OUT_VENTAS_PATH is not None:
-            base_dir, _ = cls._split_target_dir_and_name(cls.OUT_VENTAS_PATH, "VENTAS.xlsx")
-            return base_dir, "TABLAS_INFORME_BOT.xlsx"
-        cfg = cls.require_reports_output_path()
-        return cls._split_target_dir_and_name(cfg, "TABLAS_INFORME_BOT.xlsx")
-
-    @classmethod
     def require_fixed_inputs_path(cls) -> Path:
         if cls.FIXED_INPUTS_PATH is None:
             raise ValueError("La variable PATH_INSUMOS_FIJOS no está definida en el archivo .env.")
@@ -314,7 +299,6 @@ class EnvConfig:
         cls.HISTORIAL_VENTAS_PATH = _resolve_env_path("PATH_HISTORIAL_VENTAS")
         cls.OUT_VENTAS_PATH = _resolve_env_path("PATH_OUT_VENTAS")
         cls.OUT_DESPACHO_MES_PATH = _resolve_env_path("PATH_OUT_DESPACHO_MES")
-        cls.OUT_TABLAS_INFORME_PATH = _resolve_env_path("PATH_OUT_TABLAS_INFORME")
         cls.DATA_PATH = None
         cls.FIXED_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_FIJOS")
         cls.DYNAMIC_INPUTS_PATH = _resolve_env_path("PATH_INSUMOS_DINAMICOS")

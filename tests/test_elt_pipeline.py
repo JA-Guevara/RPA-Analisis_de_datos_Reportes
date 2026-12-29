@@ -410,11 +410,11 @@ class TestEltPipeline(unittest.TestCase):
         self.assertIn("CREATE TABLE pipeline_executions", res.stdout)
         self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_ventas_bi]", res.stdout)
         self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_bi]", res.stdout)
-        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes]", res.stdout)
-        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes2]", res.stdout)
-        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_rf_inicial]", res.stdout)
-        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_rf_proyeccion_cemento]", res.stdout)
-        self.assertIn("CREATE OR ALTER VIEW [dbo].[vw_precio_cerrado]", res.stdout)
+        self.assertNotIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes]", res.stdout)
+        self.assertNotIn("CREATE OR ALTER VIEW [dbo].[vw_despacho_mes2]", res.stdout)
+        self.assertNotIn("CREATE OR ALTER VIEW [dbo].[vw_rf_inicial]", res.stdout)
+        self.assertNotIn("CREATE OR ALTER VIEW [dbo].[vw_rf_proyeccion_cemento]", res.stdout)
+        self.assertNotIn("CREATE OR ALTER VIEW [dbo].[vw_precio_cerrado]", res.stdout)
         self.assertIn("ix_int_despacho_bi_fecha_salida", res.stdout)
         self.assertIn("ix_int_query_anio_mes", res.stdout)
         self.assertIn("ix_int_gd20_anio_mes", res.stdout)
@@ -791,7 +791,6 @@ class TestEltPipeline(unittest.TestCase):
              patch("itacamba_reportes.outputs.ventas_bi.export.get_ventas_bi_dataframe", return_value=df_v) as mock_v, \
              patch("itacamba_reportes.outputs.despacho_bi.export.get_despacho_bi_dataframe", return_value=df_d) as mock_d, \
              patch("itacamba_reportes.outputs.despacho_mes.export.export_despacho_mes", return_value=Path("DESPACHO_MES.xlsx")) as mock_m, \
-             patch("itacamba_reportes.outputs.despacho_mes.export.export_tablas_informe_parcial", return_value=Path("TABLAS_INFORME_BOT.xlsx")) as mock_ti, \
              patch("itacamba_reportes.cli.export_ventas_mensual", return_value=Path("VENTAS.xlsx")) as mock_vm, \
              patch("itacamba_reportes.cli.export_historial_ventas", return_value=Path("HISTORIAL VENTAS.xlsx")) as mock_h, \
              patch("itacamba_reportes.cli.close_month_and_export_historial") as mock_close, \
@@ -801,7 +800,6 @@ class TestEltPipeline(unittest.TestCase):
             mock_v.assert_called_once_with(from_history=False, years_back=1)
             mock_d.assert_called_once_with(from_history=False, years_back=1)
             mock_m.assert_called_once_with()
-            mock_ti.assert_called_once_with()
             mock_vm.assert_called_once_with(df_ventas=df_v, df_despachos=df_d, years_back=1)
             mock_close.assert_not_called()
             mock_h.assert_not_called()
@@ -3700,21 +3698,19 @@ class TestEltPipeline(unittest.TestCase):
         finally:
             conn_mod.set_engine(orig_eng)
 
-    def test_bi_sql_views_rolling_window_and_tablas_informe(self):
+    def test_bi_sql_views_and_rolling_window_exports(self):
         import openpyxl
-        from sqlalchemy import create_engine, text
+        from sqlalchemy import create_engine, inspect as sa_inspect, text
         from sqlalchemy.pool import StaticPool
         import itacamba_reportes.core.db.connection as conn_mod
         import itacamba_reportes.outputs.despacho_bi.export as dbi_exp
-        import itacamba_reportes.outputs.despacho_mes.export as dmes_exp
         import itacamba_reportes.outputs.ventas_bi.export as vbi_exp
         from itacamba_reportes.cli import main
         from itacamba_reportes.core.db.base import Base
         from itacamba_reportes.core.db.schema import sync_bi_views
-        from itacamba_reportes.core.db.views import BI_VIEW_NAMES
+        from itacamba_reportes.core.db.views import BI_VIEW_NAMES, OBSOLETE_BI_VIEW_NAMES, get_view_select_sql
         from itacamba_reportes.core.io.column_mappings import (
             DESPACHO_BI_MAPPING,
-            DESPACHO_MES_MAPPING,
             VENTAS_BI_EXPORT_MAPPING,
         )
         from itacamba_reportes.core.settings import EnvConfig
@@ -3728,9 +3724,15 @@ class TestEltPipeline(unittest.TestCase):
         orig_eng = conn_mod._engine
         conn_mod.set_engine(mem_eng)
         try:
-            # 1. Crear las 7 vistas BI en SQLite y verificar que existan todas
+            # 1. Crear vistas obsoletas previas y verificar que sync_bi_views las purga dejando solo las 2 oficiales
+            with mem_eng.begin() as conn:
+                for obs in OBSOLETE_BI_VIEW_NAMES:
+                    conn.execute(text(f"CREATE VIEW [{obs}] AS SELECT 1 AS x"))
             created = sync_bi_views(mem_eng)
+            self.assertEqual(tuple(created), ("vw_ventas_bi", "vw_despacho_bi"))
             self.assertEqual(tuple(created), BI_VIEW_NAMES)
+            live_views = set(sa_inspect(mem_eng).get_view_names())
+            self.assertEqual(live_views, {"vw_ventas_bi", "vw_despacho_bi"})
 
             # 2. Poblar 3 años (2024, 2025, 2026) con valores crudos GENERIC / AGENCIA / NULL
             with mem_eng.begin() as conn:
@@ -3758,25 +3760,12 @@ class TestEltPipeline(unittest.TestCase):
                     "(2025, 11, 10, '2025-11-10 09:00:00', 502, 150.0, 0.0, 'VENTA DIRECTA'), "
                     "(2026, 12, 10, '2026-12-10 09:00:00', 503, 200.0, 0.0, 'VENTA DIRECTA')"
                 ))
-                conn.execute(text(
-                    "INSERT INTO int_despacho_mes "
-                    "(gerencia, equipo, departamento, localidad, centro_distribucion, producto, incoterms, anio, mes, dia, codigo_cliente, rf, despacho_t, rf_ajustado_im, proyeccion, nombre_cliente, vendedor, tipo_venta, canal, semana2) "
-                    "VALUES "
-                    "('GERENCIA SCZ', 'EQ1', 'SANTA CRUZ', 'ABAPO', 'PLANTA', 'CEMENTO IM-40', 'CIF', 2026, 12, 5, 5219361, 12.5, 10.0, 12.5, 10.0, 'CLI1', 'VEND1', 'AGENCIA ITACAMBA', 'REVENTA', 'SEM 1'), "
-                    "('GERENCIA SCZ', 'EQ1', 'SANTA CRUZ', 'ABAPO', 'PLANTA', 'CEMENTO IM-40', 'CIF', 2026, 12, 6, 5219361, 0.0, 0.0, 0.0, 0.0, 'CLI1', 'VEND1', 'VENTA DIRECTA', 'REVENTA', 'SEM 1')"
-                ))
 
-            # 3. Validar las 7 vistas SQL en columnas, orden, filtros y normalizacion
+            # 3. Validar las 2 vistas SQL BI en columnas, orden, tipado y normalizacion
             with mem_eng.connect() as conn:
                 df_vw_v = pd.read_sql(text("SELECT * FROM [vw_ventas_bi] ORDER BY [AÑO]"), conn)
                 df_vw_d = pd.read_sql(text("SELECT * FROM [vw_despacho_bi] ORDER BY [Año]"), conn)
-                df_vw_dm = pd.read_sql(text("SELECT * FROM [vw_despacho_mes] ORDER BY [Día]"), conn)
-                df_vw_dm2 = pd.read_sql(text("SELECT * FROM [vw_despacho_mes2]"), conn)
-                df_vw_rfi = pd.read_sql(text("SELECT * FROM [vw_rf_inicial]"), conn)
-                df_vw_rfp = pd.read_sql(text("SELECT * FROM [vw_rf_proyeccion_cemento]"), conn)
-                df_vw_pre = pd.read_sql(text("SELECT * FROM [vw_precio_cerrado] ORDER BY [AÑO], [MES]"), conn)
 
-            # vw_ventas_bi: 74 cols exactas + todo el historico (3 años) + normalizacion SQL
             self.assertEqual(list(df_vw_v.columns), list(VENTAS_BI_EXPORT_MAPPING.values()))
             self.assertEqual(len(df_vw_v), 3)
             self.assertEqual(df_vw_v["DPTO"].iloc[0], "EXPORTACION")
@@ -3786,14 +3775,11 @@ class TestEltPipeline(unittest.TestCase):
             self.assertEqual(float(df_vw_v["Bonificaciones"].iloc[0]), 0.0)
             self.assertEqual(str(df_vw_v["Fe.contabilización"].iloc[0]), "2024-12-15")
 
-            # vw_despacho_bi: 79 cols exactas + todo el historico (3 años)
             self.assertEqual(list(df_vw_d.columns), list(DESPACHO_BI_MAPPING.values()))
             self.assertEqual(len(df_vw_d), 3)
             self.assertEqual(df_vw_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
             self.assertEqual(str(df_vw_d["Día natural"].iloc[0]), "2024-12-10")
 
-            # Validar tipado SQL Server DATE y DECIMAL en vistas BI para Power BI sin paso Tipo cambiado
-            from itacamba_reportes.core.db.views import get_view_select_sql
             sql_v_ms = get_view_select_sql("vw_ventas_bi", "mssql")
             sql_d_ms = get_view_select_sql("vw_despacho_bi", "mssql")
             self.assertIn("CAST(v.[fe_contabilizacion] AS DATE) AS [Fe.contabilización]", sql_v_ms)
@@ -3803,54 +3789,23 @@ class TestEltPipeline(unittest.TestCase):
             self.assertIn("CAST(d.[fecha_salida] AS DATE) AS [Día natural]", sql_d_ms)
             self.assertIn("CAST(d.[fecha_facturacion] AS DATE) AS [Fecha facturación]", sql_d_ms)
 
-            # vw_despacho_mes, vw_despacho_mes2, vw_rf_inicial, vw_rf_proyeccion_cemento
-            self.assertEqual(list(df_vw_dm.columns), list(DESPACHO_MES_MAPPING.values()))
-            self.assertEqual(len(df_vw_dm), 2)
-            self.assertEqual(str(df_vw_dm["Fecha"].iloc[0]), "2026-12-05")
-            self.assertEqual(df_vw_dm["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
-            self.assertEqual(len(df_vw_dm2), 1)
-            self.assertEqual(len(df_vw_rfi), 1)
-            self.assertEqual(len(df_vw_rfp), 1)
-            self.assertIn("PROYECCIÓN CIERRE ", df_vw_rfp.columns)
-            self.assertEqual(float(df_vw_rfp["PROYECCIÓN CIERRE "].iloc[0]), 10.0)
-
-            # vw_precio_cerrado: solo meses CLOSED (2024-12 y 2025-11), excluye 2026-12 OPEN
-            self.assertEqual(len(df_vw_pre), 2)
-            self.assertEqual(list(df_vw_pre["AÑO"]), [2024, 2025])
-            self.assertEqual(df_vw_pre["DPTO"].iloc[0], "EXPORTACION")
-            self.assertEqual(str(df_vw_pre["DATE"].iloc[0]), "2024-12-01")
-
             # 4. Ventana móvil en VENTAS.xlsx (1 año atrás -> solo 2025 y 2026; 2024 queda solo en SQL)
             with tempfile.TemporaryDirectory() as tmp:
                 out_dir = Path(tmp)
                 with patch.object(vbi_exp, "engine", mem_eng), \
                      patch.object(dbi_exp, "engine", mem_eng), \
-                     patch.object(dmes_exp, "engine", mem_eng), \
-                     patch.object(EnvConfig, "VENTAS_EXCEL_ANIOS_ATRAS", 1), \
-                     patch.object(EnvConfig, "OUT_TABLAS_INFORME_PATH", out_dir / "TABLAS_INFORME_BOT.xlsx"):
+                     patch.object(EnvConfig, "VENTAS_EXCEL_ANIOS_ATRAS", 1):
                     p_ventas = export_ventas_mensual(target_dir=out_dir)
-                    p_ti = dmes_exp.export_tablas_informe_parcial(target_dir=out_dir)
 
                 wb_v = openpyxl.load_workbook(p_ventas)
                 try:
                     self.assertEqual(wb_v.sheetnames, ["VENTAS", "DESPACHOS"])
-                    # 2 filas (2025 y 2026) + 1 encabezado = 3; excluye 2024
                     self.assertEqual(wb_v["VENTAS"].max_row, 3)
                     self.assertEqual(wb_v["DESPACHOS"].max_row, 3)
                     self.assertEqual(wb_v["VENTAS"].max_column, 74)
                     self.assertEqual(wb_v["DESPACHOS"].max_column, 79)
                 finally:
                     wb_v.close()
-
-                wb_ti = openpyxl.load_workbook(p_ti)
-                try:
-                    self.assertEqual(wb_ti.sheetnames, ["DESPACHO_MES2", "RF INICIAL", "RF PROYECCION", "PRECIO"])
-                    self.assertEqual(wb_ti["DESPACHO_MES2"].max_row, 2)
-                    self.assertEqual(wb_ti["RF INICIAL"].max_row, 2)
-                    self.assertEqual(wb_ti["RF PROYECCION"].max_row, 2)
-                    self.assertEqual(wb_ti["PRECIO"].max_row, 3)
-                finally:
-                    wb_ti.close()
 
                 # 5. load_historial_ventas_excel normaliza GENERIC/AGENCIA/Bonificaciones nulas directo al cargar a BD
                 hist_xlsx = out_dir / "HISTORIAL VENTAS.xlsx"
@@ -3878,7 +3833,6 @@ class TestEltPipeline(unittest.TestCase):
 
             # 6. CLI sync-views funciona y gd20/transform.sql normaliza GENERIC en SELECT final sin tocar ingreso_bruto
             self.assertEqual(main(["sync-views"]), 0)
-            from sqlalchemy import inspect as sa_inspect
             from itacamba_reportes.core.audit.period_control import infer_dominant_period
             self.assertTrue(sa_inspect(conn_mod.engine).has_table("int_ventas_bi"))
             self.assertIsNone(infer_dominant_period("int_query", eng=conn_mod.engine))

@@ -52,12 +52,12 @@ def export_all_reports_parallel(
     from itacamba_reportes.core.settings import EnvConfig
 
     years_back = EnvConfig.VENTAS_EXCEL_ANIOS_ATRAS
-    logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx + TABLAS_INFORME_BOT.xlsx)...")
+    logger.info("--> Iniciando EXPORTACIONES en paralelo (VENTAS.xlsx + DESPACHO_MES.xlsx)...")
     t_exp = perf_counter()
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from itacamba_reportes.outputs.ventas_bi.export import get_ventas_bi_dataframe
     from itacamba_reportes.outputs.despacho_bi.export import get_despacho_bi_dataframe
-    from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes, export_tablas_informe_parcial
+    from itacamba_reportes.outputs.despacho_mes.export import export_despacho_mes
 
     cycle_period = get_cycle_target_period()
     period_kw: dict[str, int] = {"anio": cycle_period[0], "mes": cycle_period[1]} if cycle_period is not None else {}
@@ -122,21 +122,6 @@ def export_all_reports_parallel(
     if is_fin_de_mes:
         close_month_and_export_historial(**period_kw, export_excel=False)
 
-    try:
-        ti_kw: dict[str, object] = {}
-        if cycle_period is not None:
-            ti_kw["target_month"] = cycle_period
-        if corte_fecha:
-            ti_kw["corte_fecha"] = corte_fecha
-        if incluir_hasta:
-            ti_kw["incluir_hasta"] = incluir_hasta
-        if is_fin_de_mes:
-            ti_kw["is_fin_de_mes"] = is_fin_de_mes
-        ti_path = export_tablas_informe_parcial(**ti_kw)  # type: ignore[arg-type]
-        logger.info("Exportación completada: %s (hojas parciales Tablas de informe)", getattr(ti_path, "name", ti_path))
-    except Exception as exc:
-        logger.warning("No se pudo exportar TABLAS_INFORME_BOT.xlsx: %s", exc)
-
     pending_periods = consume_historial_export_periods()
     if force_historial or (EnvConfig.EXPORT_HISTORIAL_AUTOMATICO and (pending_periods or is_fin_de_mes)):
         hist_path = export_historial_ventas(from_history=True)
@@ -161,7 +146,6 @@ _CLI_ALERT_COMMANDS = frozenset({
     "run-despacho-bi",
     "run-despacho-mes",
     "export-historial",
-    "export-tablas-informe",
     "load-historial",
     "close-month",
     "sync-views",
@@ -374,9 +358,6 @@ def main(argv: list[str] | None = None) -> int:
     p_dmes.add_argument("--fin-de-mes", action="store_true", help="Incluye todos los días hasta el cierre.")
     p_dmes.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
     subparsers.add_parser("export-historial", help="Exporta HISTORIAL VENTAS.xlsx (hojas VENTAS y DESPACHOS) desde tablas acumulativas.")
-    p_ti = subparsers.add_parser("export-tablas-informe", help="Exporta TABLAS_INFORME_BOT.xlsx (DESPACHO_MES2, RF INICIAL, RF PROYECCION cemento, PRECIO cerrado).")
-    p_ti.add_argument("--fin-de-mes", action="store_true", help="Usa el día de corte como cierre.")
-    p_ti.add_argument("--corte-fecha", default=None, help="Fecha de corte YYYY-MM-DD.")
     p_load_hist = subparsers.add_parser("load-historial", help="Importa HISTORIAL VENTAS.xlsx inicial hacia int_ventas_bi e int_despacho_bi.")
     p_load_hist.add_argument("--file", default=None, help="Ruta manual de HISTORIAL VENTAS.xlsx (por defecto PATH_HISTORIAL_VENTAS).")
     p_load_hist.add_argument("--before", default=None, help="Importar solo períodos anteriores a YYYY-MM (ej: 2026-12).")
@@ -623,12 +604,6 @@ def main(argv: list[str] | None = None) -> int:
             run_despacho_mes(is_fin_de_mes=args.fin_de_mes, corte_fecha=args.corte_fecha)
         elif args.command == "export-historial":
             export_historial_ventas(from_history=True)
-        elif args.command == "export-tablas-informe":
-            from itacamba_reportes.outputs.despacho_mes.export import export_tablas_informe_parcial
-            export_tablas_informe_parcial(
-                corte_fecha=getattr(args, "corte_fecha", None),
-                is_fin_de_mes=bool(getattr(args, "fin_de_mes", False)),
-            )
         elif args.command == "load-historial":
             only_before = None
             if args.before:

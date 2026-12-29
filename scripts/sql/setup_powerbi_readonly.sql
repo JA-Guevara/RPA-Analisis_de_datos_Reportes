@@ -16,12 +16,14 @@ END
 GO
 
 -- 2. Crear Login SQL de solo lectura dedicado para Power BI / Data Gateway
+--    Sin vencimiento de clave (CHECK_EXPIRATION = OFF).
 --    IMPORTANTE: Reemplazar la contraseña de ejemplo antes de ejecutar.
 IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'pbi_reportes_ro')
 BEGIN
     CREATE LOGIN [pbi_reportes_ro]
         WITH PASSWORD = N'REEMPLAZAR_POR_CLAVE_SEGURA_2026!',
              CHECK_POLICY = ON,
+             CHECK_EXPIRATION = OFF,
              DEFAULT_DATABASE = [Reportes_Itacamba];
 END
 GO
@@ -29,20 +31,15 @@ GO
 USE [Reportes_Itacamba];
 GO
 
--- 3. Crear usuario en la BD y otorgar SELECT unicamente sobre las vistas BI oficiales
+-- 3. Crear usuario en la BD y otorgar SELECT unicamente sobre las 2 vistas BI oficiales
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'pbi_reportes_ro')
 BEGIN
     CREATE USER [pbi_reportes_ro] FOR LOGIN [pbi_reportes_ro];
 END
 GO
 
-GRANT SELECT ON OBJECT::[dbo].[vw_ventas_bi]              TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_despacho_bi]            TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_despacho_mes]           TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_despacho_mes2]          TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_rf_inicial]             TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_rf_proyeccion_cemento]  TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_precio_cerrado]         TO [pbi_reportes_ro];
+GRANT SELECT ON OBJECT::[dbo].[vw_ventas_bi]    TO [pbi_reportes_ro];
+GRANT SELECT ON OBJECT::[dbo].[vw_despacho_bi]  TO [pbi_reportes_ro];
 GO
 
 -- ============================================================================
@@ -73,16 +70,4 @@ SELECT
 FROM [dbo].[vw_despacho_bi]
 GROUP BY [Año]
 ORDER BY [Año];
-GO
-
--- 4.3 Verificacion de vistas parciales de Tablas de informe
-SELECT 'vw_despacho_mes'          AS vista, COUNT(*) AS filas, SUM([PROYECCIÓN]) AS total_t FROM [dbo].[vw_despacho_mes]
-UNION ALL
-SELECT 'vw_despacho_mes2'         AS vista, COUNT(*) AS filas, SUM([PROYECCIÓN]) AS total_t FROM [dbo].[vw_despacho_mes2]
-UNION ALL
-SELECT 'vw_rf_inicial'            AS vista, COUNT(*) AS filas, SUM([RF])         AS total_t FROM [dbo].[vw_rf_inicial]
-UNION ALL
-SELECT 'vw_rf_proyeccion_cemento' AS vista, COUNT(*) AS filas, SUM([PROYECCIÓN CIERRE ]) AS total_t FROM [dbo].[vw_rf_proyeccion_cemento]
-UNION ALL
-SELECT 'vw_precio_cerrado'        AS vista, COUNT(*) AS filas, SUM([Volumen])    AS total_t FROM [dbo].[vw_precio_cerrado];
 GO

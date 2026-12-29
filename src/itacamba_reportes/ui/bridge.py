@@ -2547,12 +2547,6 @@ class BotBridge:
                 False,
             ),
             (
-                "PATH_OUT_TABLAS_INFORME",
-                "Ruta opcional de salida para TABLAS_INFORME_BOT.xlsx (hojas parciales automáticas)",
-                "rutas",
-                False,
-            ),
-            (
                 "VENTAS_EXCEL_ANIOS_ATRAS",
                 "Años hacia atrás incluidos en VENTAS.xlsx de control (1 = año actual + anterior, 0 = año actual, all = todo)",
                 "rutas",
