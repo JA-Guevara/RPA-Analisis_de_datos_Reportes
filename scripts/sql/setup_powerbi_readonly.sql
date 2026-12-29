@@ -31,15 +31,18 @@ GO
 USE [Reportes_Itacamba];
 GO
 
--- 3. Crear usuario en la BD y otorgar SELECT unicamente sobre las 2 vistas BI oficiales
+-- 3. Crear usuario en la BD y asignarlo al rol db_datareader (solo lectura en toda la BD,
+--    incluyendo automaticamente cualquier vista nueva en futuras etapas; nunca puede modificar ni borrar)
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'pbi_reportes_ro')
 BEGIN
     CREATE USER [pbi_reportes_ro] FOR LOGIN [pbi_reportes_ro];
 END
 GO
 
-GRANT SELECT ON OBJECT::[dbo].[vw_ventas_bi]    TO [pbi_reportes_ro];
-GRANT SELECT ON OBJECT::[dbo].[vw_despacho_bi]  TO [pbi_reportes_ro];
+IF ISNULL(IS_ROLEMEMBER(N'db_datareader', N'pbi_reportes_ro'), 0) = 0
+BEGIN
+    ALTER ROLE [db_datareader] ADD MEMBER [pbi_reportes_ro];
+END
 GO
 
 -- ============================================================================
@@ -54,7 +57,8 @@ SELECT
     SUM([INGRESO BRUTO])            AS total_ingreso,
     SUM([Bonificaciones])           AS total_bonif,
     SUM(CASE WHEN [DPTO] = 'GENERIC' THEN 1 ELSE 0 END) AS residual_generic,
-    SUM(CASE WHEN UPPER([TIPO DE VENTA]) LIKE '%AGENCIA%' THEN 1 ELSE 0 END) AS residual_agencia
+    SUM(CASE WHEN UPPER([TIPO DE VENTA]) LIKE '%AGENCIA%' THEN 1 ELSE 0 END) AS residual_agencia,
+    SUM(CASE WHEN [VENDEDOR] = '0' OR [VENDEDOR OK] = '0' THEN 1 ELSE 0 END) AS residual_vendedor_cero
 FROM [dbo].[vw_ventas_bi]
 GROUP BY [AÑO]
 ORDER BY [AÑO];
@@ -66,7 +70,8 @@ SELECT
     COUNT(*)                        AS filas,
     SUM([Despacho(t)])              AS total_despacho_t,
     SUM([Traslados (t)])            AS total_traslados_t,
-    SUM(CASE WHEN UPPER([Tipo de venta]) LIKE '%AGENCIA%' THEN 1 ELSE 0 END) AS residual_agencia
+    SUM(CASE WHEN UPPER([Tipo de venta]) LIKE '%AGENCIA%' THEN 1 ELSE 0 END) AS residual_agencia,
+    SUM(CASE WHEN [VENDEDOR] = '0' THEN 1 ELSE 0 END) AS residual_vendedor_cero
 FROM [dbo].[vw_despacho_bi]
 GROUP BY [Año]
 ORDER BY [Año];
