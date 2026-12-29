@@ -21,16 +21,15 @@ def run_pipeline(force: bool = False) -> dict[str, int]:
         reader = FastExcelReader(CARTERA_SPEC, EnvConfig.require_cartera_path())
         file_path = reader.resolve_path()
 
-        cached_count = cached_table_rows_if_unchanged("cartera", file_path, "int_cartera", engine, force=force)
-        if cached_count is not None:
-            duration = perf_counter() - t0
-            logger.info("CARTERA sin cambios detectados (%s, %d filas en BD). Omitiendo re-ingesta.", file_path.name, cached_count)
-            record_execution("cartera", "SUCCESS", cached_count, duration, f"skipped_cache=True, rows={cached_count}")
-            return {"stg_cartera": 0, "int_cartera": cached_count}
+        cached_stg = cached_table_rows_if_unchanged("cartera", file_path, "stg_cartera", engine, force=force)
+        if cached_stg is not None:
+            logger.info("CARTERA sin cambios detectados (%s, %d filas en stg_cartera); ejecutando solo cruce SQL.", file_path.name, cached_stg)
+            stg_rows = 0
+        else:
+            stg_rows = ingest_cartera()
+            save_file_signature("cartera", file_path)
 
-        stg_rows = ingest_cartera()
         int_rows = transform_cartera()
-        save_file_signature("cartera", file_path)
         duration = perf_counter() - t0
         record_execution("cartera", "SUCCESS", int_rows, duration, f"stg={stg_rows}, int={int_rows}")
         logger.info("=== Pipeline CARTERA completado: %d filas en %.2fs ===", int_rows, duration)

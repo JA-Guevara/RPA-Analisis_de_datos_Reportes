@@ -1983,13 +1983,13 @@ class TestEltPipeline(unittest.TestCase):
                 ):
                     stack.enter_context(ctx)
 
-                # 1. CARTERA usa DYNAMIC_INPUTS_PATH y omite segunda pasada si no cambio
+                # 1. CARTERA usa DYNAMIC_INPUTS_PATH, omite lectura Excel si no cambio pero re-ejecuta cruce SQL (Donaciones)
                 with patch.object(cartera_pl, "ingest_cartera", return_value=10) as m_ing_c, \
                      patch.object(cartera_pl, "transform_cartera", return_value=10) as m_trn_c:
                     cartera_pl.run_pipeline()
                     cartera_pl.run_pipeline()
                     self.assertEqual(m_ing_c.call_count, 1)
-                    self.assertEqual(m_trn_c.call_count, 1)
+                    self.assertEqual(m_trn_c.call_count, 2)
 
                 # 2. REFERENCIAS y PROYECCION omiten re-ingesta si el archivo no cambio
                 with patch.object(ref_pl, "ingest_referencias", return_value={"int_ref_material": 5}) as m_ing_r:

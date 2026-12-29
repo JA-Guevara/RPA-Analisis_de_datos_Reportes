@@ -612,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"Formato inválido para --before (esperado YYYY-MM): {args.before}")
                 only_before = (int(parts[0]), int(parts[1]))
             res = load_historial_ventas_excel(
-                file_path=Path(args.file) if args.file else None,
+                file_path=Path(str(args.file).strip()) if args.file and str(args.file).strip() else None,
                 only_before_period=only_before,
                 replace_all=bool(args.replace_all),
                 force_closed=bool(args.force_closed),
