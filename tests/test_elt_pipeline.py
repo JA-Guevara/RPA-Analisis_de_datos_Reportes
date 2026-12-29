@@ -3815,12 +3815,12 @@ class TestEltPipeline(unittest.TestCase):
                     pd.DataFrame([{
                         "Ejercicio": 2023, "AÑO": 2023, "MES": 6, "Documento comercial": 77,
                         "DPTO": "GENERIC", "REGION M": "GENERIC", "DPTO PAGADOR": "GENERIC",
-                        "TIPO DE VENTA": "AGENCIA BENI", "VENDEDOR SAP": "0", "VENDEDOR": "0", "VENDEDOR OK": "0",
+                        "TIPO DE VENTA": "AGENCIA BENI", "VENDEDOR SAP": 0.0, "VENDEDOR": "0", "VENDEDOR OK": 0,
                         "Bonificaciones": None,
                     }]).to_excel(writer, sheet_name="VENTAS", index=False)
                     pd.DataFrame([{
                         "Año": 2023, "Mes": 6, "x": 10, "Documento venta": 88,
-                        "Tipo de venta": "AGENCIA BENI", "VENDEDOR": "0",
+                        "Tipo de venta": "AGENCIA BENI", "VENDEDOR": 0.0,
                     }]).to_excel(writer, sheet_name="DESPACHOS", index=False)
                 load_historial_ventas_excel(file_path=hist_xlsx, force_closed=True)
                 with mem_eng.connect() as conn:
