@@ -30,6 +30,7 @@ def _table_ref(name: str, is_mssql: bool) -> str:
 def _ventas_bi_select_sql(is_mssql: bool) -> str:
     tbl = _table_ref("int_ventas_bi", is_mssql)
     date_fields = {"fe_contabilizacion", "fecha_entrada", "fecha_valor"}
+    seller_fields = {"vendedor_sap", "vendedor", "vendedor_ok"}
     exprs: list[str] = []
     for field, alias in VENTAS_BI_EXPORT_MAPPING.items():
         if field == "dpto":
@@ -40,6 +41,8 @@ def _ventas_bi_select_sql(is_mssql: bool) -> str:
             expr = "CASE WHEN UPPER(LTRIM(RTRIM(COALESCE(v.dpto_pagador, '')))) = 'GENERIC' THEN 'EXPORTACION' ELSE v.dpto_pagador END"
         elif field == "tipo_venta":
             expr = "CASE WHEN UPPER(COALESCE(v.tipo_venta, '')) LIKE '%AGENCIA%' THEN 'VENTA INDIRECTA' ELSE v.tipo_venta END"
+        elif field in seller_fields:
+            expr = f"CASE WHEN LTRIM(RTRIM(COALESCE(v.[{field}], ''))) = '0' THEN 'OTROS' ELSE v.[{field}] END"
         elif field == "bonificaciones":
             expr = "CAST(COALESCE(v.bonificaciones, 0) AS DECIMAL(18, 4))" if is_mssql else "COALESCE(v.bonificaciones, 0)"
         elif field in date_fields:
@@ -60,6 +63,8 @@ def _despacho_bi_select_sql(is_mssql: bool) -> str:
             expr = "CAST(NULL AS VARCHAR(1))"
         elif field == "tipo_venta":
             expr = "CASE WHEN UPPER(COALESCE(d.tipo_venta, '')) LIKE '%AGENCIA%' THEN 'VENTA INDIRECTA' ELSE d.tipo_venta END"
+        elif field == "vendedor":
+            expr = "CASE WHEN LTRIM(RTRIM(COALESCE(d.vendedor, ''))) = '0' THEN 'OTROS' ELSE d.vendedor END"
         elif field in date_fields:
             expr = f"CAST(d.[{field}] AS DATE)" if is_mssql else f"date(d.[{field}])"
         else:

@@ -3746,19 +3746,19 @@ class TestEltPipeline(unittest.TestCase):
                 ))
                 conn.execute(text(
                     "INSERT INTO int_ventas_bi "
-                    "(ejercicio, anio, mes, fe_contabilizacion, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, bonificaciones) "
+                    "(ejercicio, anio, mes, fe_contabilizacion, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, vendedor_sap, vendedor, vendedor_ok, bonificaciones) "
                     "VALUES "
-                    "(2024, 2024, 12, '2024-12-15 14:30:00', 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', NULL), "
-                    "(2025, 2025, 11, '2025-11-15 10:00:00', 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 0.0), "
-                    "(2026, 2026, 12, '2026-12-15 08:15:00', 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 5.0)"
+                    "(2024, 2024, 12, '2024-12-15 14:30:00', 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', '0', '0', '0', NULL), "
+                    "(2025, 2025, 11, '2025-11-15 10:00:00', 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 'V10', 'JUAN', 'JUAN', 0.0), "
+                    "(2026, 2026, 12, '2026-12-15 08:15:00', 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 'V20', 'ANA', 'ANA', 5.0)"
                 ))
                 conn.execute(text(
                     "INSERT INTO int_despacho_bi "
-                    "(anio, mes, dia, fecha_salida, nro_pedido, despacho_t, traslados_t, tipo_venta) "
+                    "(anio, mes, dia, fecha_salida, nro_pedido, despacho_t, traslados_t, tipo_venta, vendedor) "
                     "VALUES "
-                    "(2024, 12, 10, '2024-12-10 09:00:00', 501, 100.0, 0.0, 'AGENCIA'), "
-                    "(2025, 11, 10, '2025-11-10 09:00:00', 502, 150.0, 0.0, 'VENTA DIRECTA'), "
-                    "(2026, 12, 10, '2026-12-10 09:00:00', 503, 200.0, 0.0, 'VENTA DIRECTA')"
+                    "(2024, 12, 10, '2024-12-10 09:00:00', 501, 100.0, 0.0, 'AGENCIA', '0'), "
+                    "(2025, 11, 10, '2025-11-10 09:00:00', 502, 150.0, 0.0, 'VENTA DIRECTA', 'JUAN'), "
+                    "(2026, 12, 10, '2026-12-10 09:00:00', 503, 200.0, 0.0, 'VENTA DIRECTA', 'ANA')"
                 ))
 
             # 3. Validar las 2 vistas SQL BI en columnas, orden, tipado y normalizacion
@@ -3772,12 +3772,18 @@ class TestEltPipeline(unittest.TestCase):
             self.assertEqual(df_vw_v["REGION M"].iloc[0], "EXPORTACION")
             self.assertEqual(df_vw_v["DPTO PAGADOR"].iloc[0], "EXPORTACION")
             self.assertEqual(df_vw_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
+            self.assertEqual(df_vw_v["VENDEDOR SAP"].iloc[0], "OTROS")
+            self.assertEqual(df_vw_v["VENDEDOR"].iloc[0], "OTROS")
+            self.assertEqual(df_vw_v["VENDEDOR OK"].iloc[0], "OTROS")
+            self.assertEqual(df_vw_v["VENDEDOR SAP"].iloc[1], "V10")
             self.assertEqual(float(df_vw_v["Bonificaciones"].iloc[0]), 0.0)
             self.assertEqual(str(df_vw_v["Fe.contabilización"].iloc[0]), "2024-12-15")
 
             self.assertEqual(list(df_vw_d.columns), list(DESPACHO_BI_MAPPING.values()))
             self.assertEqual(len(df_vw_d), 3)
             self.assertEqual(df_vw_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
+            self.assertEqual(df_vw_d["VENDEDOR"].iloc[0], "OTROS")
+            self.assertEqual(df_vw_d["VENDEDOR"].iloc[1], "JUAN")
             self.assertEqual(str(df_vw_d["Día natural"].iloc[0]), "2024-12-10")
 
             sql_v_ms = get_view_select_sql("vw_ventas_bi", "mssql")
