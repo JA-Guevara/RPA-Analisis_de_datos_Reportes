@@ -26,6 +26,7 @@ def _table_ref(name: str, is_mssql: bool) -> str:
 
 def _ventas_bi_select_sql(is_mssql: bool) -> str:
     tbl = _table_ref("int_ventas_bi", is_mssql)
+    date_fields = {"fe_contabilizacion", "fecha_entrada", "fecha_valor"}
     exprs: list[str] = []
     for field, alias in VENTAS_BI_EXPORT_MAPPING.items():
         if field == "dpto":
@@ -37,7 +38,9 @@ def _ventas_bi_select_sql(is_mssql: bool) -> str:
         elif field == "tipo_venta":
             expr = "CASE WHEN UPPER(COALESCE(v.tipo_venta, '')) LIKE '%AGENCIA%' THEN 'VENTA INDIRECTA' ELSE v.tipo_venta END"
         elif field == "bonificaciones":
-            expr = "COALESCE(v.bonificaciones, 0)"
+            expr = "CAST(COALESCE(v.bonificaciones, 0) AS DECIMAL(18, 4))" if is_mssql else "COALESCE(v.bonificaciones, 0)"
+        elif field in date_fields:
+            expr = f"CAST(v.[{field}] AS DATE)" if is_mssql else f"date(v.[{field}])"
         else:
             expr = f"v.[{field}]"
         exprs.append(f"    {expr} AS [{alias}]")
@@ -47,12 +50,15 @@ def _ventas_bi_select_sql(is_mssql: bool) -> str:
 def _despacho_bi_select_sql(is_mssql: bool) -> str:
     tbl = _table_ref("int_despacho_bi", is_mssql)
     null_fields = {"xx"} | {f"columna{i}" for i in range(1, 13)}
+    date_fields = {"fecha_salida", "fecha_facturacion"}
     exprs: list[str] = []
     for field, alias in DESPACHO_BI_MAPPING.items():
         if field in null_fields:
             expr = "CAST(NULL AS VARCHAR(1))"
         elif field == "tipo_venta":
             expr = "CASE WHEN UPPER(COALESCE(d.tipo_venta, '')) LIKE '%AGENCIA%' THEN 'VENTA INDIRECTA' ELSE d.tipo_venta END"
+        elif field in date_fields:
+            expr = f"CAST(d.[{field}] AS DATE)" if is_mssql else f"date(d.[{field}])"
         else:
             expr = f"d.[{field}]"
         exprs.append(f"    {expr} AS [{alias}]")
@@ -206,14 +212,25 @@ def _precio_cerrado_select_sql(is_mssql: bool) -> str:
         if is_mssql
         else "date(printf('%04d-%02d-01', v.anio, v.mes))"
     )
+    gerencia_expr = "CAST('' AS VARCHAR(150))" if is_mssql else "''"
+    vol_expr = (
+        "CAST(SUM(COALESCE(v.volumen_toneladas, 0)) AS DECIMAL(18, 4))"
+        if is_mssql
+        else "SUM(COALESCE(v.volumen_toneladas, 0))"
+    )
+    ing_expr = (
+        "CAST(SUM(COALESCE(v.ingreso_bruto, 0)) AS DECIMAL(18, 4))"
+        if is_mssql
+        else "SUM(COALESCE(v.ingreso_bruto, 0))"
+    )
     return (
         "SELECT\n"
-        "    '' AS [GERENCIA],\n"
-        "    '' AS [EQUIPO],\n"
+        f"    {gerencia_expr} AS [GERENCIA],\n"
+        f"    {gerencia_expr} AS [EQUIPO],\n"
         "    v.nombre_producto AS [MATERIAL],\n"
         f"    {dpto_expr} AS [DPTO],\n"
-        "    SUM(COALESCE(v.volumen_toneladas, 0)) AS [Volumen],\n"
-        "    SUM(COALESCE(v.ingreso_bruto, 0)) AS [Ingreso],\n"
+        f"    {vol_expr} AS [Volumen],\n"
+        f"    {ing_expr} AS [Ingreso],\n"
         "    v.mes AS [MES],\n"
         f"    {date_expr} AS [DATE],\n"
         "    v.anio AS [AÑO]\n"

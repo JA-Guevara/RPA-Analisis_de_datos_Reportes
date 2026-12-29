@@ -3744,19 +3744,19 @@ class TestEltPipeline(unittest.TestCase):
                 ))
                 conn.execute(text(
                     "INSERT INTO int_ventas_bi "
-                    "(ejercicio, anio, mes, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, bonificaciones) "
+                    "(ejercicio, anio, mes, fe_contabilizacion, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, bonificaciones) "
                     "VALUES "
-                    "(2024, 2024, 12, 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', NULL), "
-                    "(2025, 2025, 11, 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 0.0), "
-                    "(2026, 2026, 12, 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 5.0)"
+                    "(2024, 2024, 12, '2024-12-15 14:30:00', 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', NULL), "
+                    "(2025, 2025, 11, '2025-11-15 10:00:00', 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 0.0), "
+                    "(2026, 2026, 12, '2026-12-15 08:15:00', 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 5.0)"
                 ))
                 conn.execute(text(
                     "INSERT INTO int_despacho_bi "
-                    "(anio, mes, dia, nro_pedido, despacho_t, traslados_t, tipo_venta) "
+                    "(anio, mes, dia, fecha_salida, nro_pedido, despacho_t, traslados_t, tipo_venta) "
                     "VALUES "
-                    "(2024, 12, 10, 501, 100.0, 0.0, 'AGENCIA'), "
-                    "(2025, 11, 10, 502, 150.0, 0.0, 'VENTA DIRECTA'), "
-                    "(2026, 12, 10, 503, 200.0, 0.0, 'VENTA DIRECTA')"
+                    "(2024, 12, 10, '2024-12-10 09:00:00', 501, 100.0, 0.0, 'AGENCIA'), "
+                    "(2025, 11, 10, '2025-11-10 09:00:00', 502, 150.0, 0.0, 'VENTA DIRECTA'), "
+                    "(2026, 12, 10, '2026-12-10 09:00:00', 503, 200.0, 0.0, 'VENTA DIRECTA')"
                 ))
                 conn.execute(text(
                     "INSERT INTO int_despacho_mes "
@@ -3784,11 +3784,24 @@ class TestEltPipeline(unittest.TestCase):
             self.assertEqual(df_vw_v["DPTO PAGADOR"].iloc[0], "EXPORTACION")
             self.assertEqual(df_vw_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
             self.assertEqual(float(df_vw_v["Bonificaciones"].iloc[0]), 0.0)
+            self.assertEqual(str(df_vw_v["Fe.contabilización"].iloc[0]), "2024-12-15")
 
             # vw_despacho_bi: 79 cols exactas + todo el historico (3 años)
             self.assertEqual(list(df_vw_d.columns), list(DESPACHO_BI_MAPPING.values()))
             self.assertEqual(len(df_vw_d), 3)
             self.assertEqual(df_vw_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
+            self.assertEqual(str(df_vw_d["Día natural"].iloc[0]), "2024-12-10")
+
+            # Validar tipado SQL Server DATE y DECIMAL en vistas BI para Power BI sin paso Tipo cambiado
+            from itacamba_reportes.core.db.views import get_view_select_sql
+            sql_v_ms = get_view_select_sql("vw_ventas_bi", "mssql")
+            sql_d_ms = get_view_select_sql("vw_despacho_bi", "mssql")
+            self.assertIn("CAST(v.[fe_contabilizacion] AS DATE) AS [Fe.contabilización]", sql_v_ms)
+            self.assertIn("CAST(v.[fecha_entrada] AS DATE) AS [Fecha de entrada]", sql_v_ms)
+            self.assertIn("CAST(v.[fecha_valor] AS DATE) AS [Fecha valor]", sql_v_ms)
+            self.assertIn("CAST(COALESCE(v.bonificaciones, 0) AS DECIMAL(18, 4)) AS [Bonificaciones]", sql_v_ms)
+            self.assertIn("CAST(d.[fecha_salida] AS DATE) AS [Día natural]", sql_d_ms)
+            self.assertIn("CAST(d.[fecha_facturacion] AS DATE) AS [Fecha facturación]", sql_d_ms)
 
             # vw_despacho_mes, vw_despacho_mes2, vw_rf_inicial, vw_rf_proyeccion_cemento
             self.assertEqual(list(df_vw_dm.columns), list(DESPACHO_MES_MAPPING.values()))
