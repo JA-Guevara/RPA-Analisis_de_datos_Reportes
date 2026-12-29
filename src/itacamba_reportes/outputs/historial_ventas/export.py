@@ -280,6 +280,11 @@ def load_historial_ventas_excel(
             mask_ag = df_sales_ready["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
             if mask_ag.any():
                 df_sales_ready.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
+        for vend_col in ("vendedor_sap", "vendedor", "vendedor_ok"):
+            if vend_col in df_sales_ready.columns:
+                mask_zero = df_sales_ready[vend_col].astype("string").str.strip() == "0"
+                if mask_zero.any():
+                    df_sales_ready.loc[mask_zero, vend_col] = "OTROS"
         if "bonificaciones" in df_sales_ready.columns:
             df_sales_ready["bonificaciones"] = pd.to_numeric(df_sales_ready["bonificaciones"], errors="coerce").fillna(0)
 
@@ -293,6 +298,10 @@ def load_historial_ventas_excel(
             mask_ag_d = df_disp_ready["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
             if mask_ag_d.any():
                 df_disp_ready.loc[mask_ag_d, "tipo_venta"] = "VENTA INDIRECTA"
+        if "vendedor" in df_disp_ready.columns:
+            mask_zero_d = df_disp_ready["vendedor"].astype("string").str.strip() == "0"
+            if mask_zero_d.any():
+                df_disp_ready.loc[mask_zero_d, "vendedor"] = "OTROS"
 
     eng = get_engine()
     all_periods: set[tuple[int, int]] = set()

@@ -3545,32 +3545,39 @@ class TestEltPipeline(unittest.TestCase):
         orig_eng = conn_mod._engine
         conn_mod.set_engine(mem_eng)
         try:
-            with mem_eng.begin() as conn:
-                conn.execute(text(
-                    "INSERT INTO int_ventas_bi (anio, mes, documento_comercial, tipo_venta, bonificaciones, dpto) "
-                    "VALUES (2026, 11, 1001, 'AGENCIA ITACAMBA', NULL, 'GENERIC')"
-                ))
-                conn.execute(text(
-                    "INSERT INTO int_despacho_bi (anio, mes, nro_pedido, tipo_venta) "
-                    "VALUES (2026, 11, 2001, 'AGENCIA')"
-                ))
-
-            with patch.object(vbi_exp, "engine", mem_eng), patch.object(dbi_exp, "engine", mem_eng):
-                df_v = vbi_exp.get_ventas_bi_dataframe(from_history=True)
-                df_d = dbi_exp.get_despacho_bi_dataframe(from_history=True)
-
-            self.assertEqual(df_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
-            self.assertEqual(float(df_v["Bonificaciones"].iloc[0]), 0.0)
-            self.assertEqual(df_v["DPTO"].iloc[0], "EXPORTACION")
-            self.assertEqual(len(df_v.columns), 74)
-            self.assertEqual(df_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
-
-            with self.assertLogs("itacamba_reportes.core.io.exporter", level="WARNING") as cap_exp:
-                _warn_if_near_excel_limit("VENTAS", EXCEL_WARNING_ROWS)
-            self.assertTrue(any("ALERTA CAPACIDAD EXCEL" in m for m in cap_exp.output))
-
             with tempfile.TemporaryDirectory() as tmp:
                 out_dir = Path(tmp)
+                raw_hist = out_dir / "HISTORIAL_RAW.xlsx"
+                with pd.ExcelWriter(raw_hist, engine="openpyxl") as writer:
+                    pd.DataFrame([{
+                        "AÑO": 2026, "MES": 11, "Documento comercial": 1001,
+                        "TIPO DE VENTA": "AGENCIA ITACAMBA", "Bonificaciones": None,
+                        "DPTO": "GENERIC", "VENDEDOR SAP": "0", "VENDEDOR": "0", "VENDEDOR OK": "0",
+                    }]).to_excel(writer, sheet_name="VENTAS", index=False)
+                    pd.DataFrame([{
+                        "Año": 2026, "Mes": 11, "Documento venta": 2001,
+                        "Tipo de venta": "AGENCIA", "VENDEDOR": "0",
+                    }]).to_excel(writer, sheet_name="DESPACHOS", index=False)
+                hist_exp.load_historial_ventas_excel(file_path=raw_hist, force_closed=True)
+
+                with patch.object(vbi_exp, "engine", mem_eng), patch.object(dbi_exp, "engine", mem_eng):
+                    df_v = vbi_exp.get_ventas_bi_dataframe(from_history=True)
+                    df_d = dbi_exp.get_despacho_bi_dataframe(from_history=True)
+
+                self.assertEqual(df_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
+                self.assertEqual(float(df_v["Bonificaciones"].iloc[0]), 0.0)
+                self.assertEqual(df_v["DPTO"].iloc[0], "EXPORTACION")
+                self.assertEqual(df_v["VENDEDOR SAP"].iloc[0], "OTROS")
+                self.assertEqual(df_v["VENDEDOR"].iloc[0], "OTROS")
+                self.assertEqual(df_v["VENDEDOR OK"].iloc[0], "OTROS")
+                self.assertEqual(len(df_v.columns), 74)
+                self.assertEqual(df_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
+                self.assertEqual(df_d["VENDEDOR"].iloc[0], "OTROS")
+
+                with self.assertLogs("itacamba_reportes.core.io.exporter", level="WARNING") as cap_exp:
+                    _warn_if_near_excel_limit("VENTAS", EXCEL_WARNING_ROWS)
+                self.assertTrue(any("ALERTA CAPACIDAD EXCEL" in m for m in cap_exp.output))
+
                 hist_file = out_dir / "HISTORIAL VENTAS.xlsx"
                 with pd.ExcelWriter(hist_file, engine="openpyxl") as writer:
                     pd.DataFrame([{"A": 1}]).to_excel(writer, sheet_name="VENTAS", index=False)
@@ -3734,7 +3741,7 @@ class TestEltPipeline(unittest.TestCase):
             live_views = set(sa_inspect(mem_eng).get_view_names())
             self.assertEqual(live_views, {"vw_ventas_bi", "vw_despacho_bi"})
 
-            # 2. Poblar 3 años (2024, 2025, 2026) con valores crudos GENERIC / AGENCIA / NULL
+            # 2. Poblar 3 años (2024, 2025, 2026) ya limpios (las reglas viven en transform.sql y load-historial)
             with mem_eng.begin() as conn:
                 conn.execute(text(
                     "INSERT INTO etl_period_control "
@@ -3748,7 +3755,7 @@ class TestEltPipeline(unittest.TestCase):
                     "INSERT INTO int_ventas_bi "
                     "(ejercicio, anio, mes, fe_contabilizacion, documento_comercial, nombre_producto, volumen_toneladas, ingreso_bruto, dpto, region_m, dpto_pagador, tipo_venta, vendedor_sap, vendedor, vendedor_ok, bonificaciones) "
                     "VALUES "
-                    "(2024, 2024, 12, '2024-12-15 14:30:00', 101, 'CEMENTO IM-40', 100.0, 50000.0, 'GENERIC', 'GENERIC', 'GENERIC', 'AGENCIA SCZ', '0', '0', '0', NULL), "
+                    "(2024, 2024, 12, '2024-12-15 14:30:00', 101, 'CEMENTO IM-40', 100.0, 50000.0, 'EXPORTACION', 'EXPORTACION', 'EXPORTACION', 'VENTA INDIRECTA', 'OTROS', 'OTROS', 'OTROS', 0.0), "
                     "(2025, 2025, 11, '2025-11-15 10:00:00', 102, 'CEMENTO IM-40', 150.0, 75000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 'V10', 'JUAN', 'JUAN', 0.0), "
                     "(2026, 2026, 12, '2026-12-15 08:15:00', 103, 'CEMENTO IM-40', 200.0, 100000.0, 'SANTA CRUZ', 'SANTA CRUZ', 'SANTA CRUZ', 'VENTA DIRECTA', 'V20', 'ANA', 'ANA', 5.0)"
                 ))
@@ -3756,42 +3763,31 @@ class TestEltPipeline(unittest.TestCase):
                     "INSERT INTO int_despacho_bi "
                     "(anio, mes, dia, fecha_salida, nro_pedido, despacho_t, traslados_t, tipo_venta, vendedor) "
                     "VALUES "
-                    "(2024, 12, 10, '2024-12-10 09:00:00', 501, 100.0, 0.0, 'AGENCIA', '0'), "
+                    "(2024, 12, 10, '2024-12-10 09:00:00', 501, 100.0, 0.0, 'VENTA INDIRECTA', 'OTROS'), "
                     "(2025, 11, 10, '2025-11-10 09:00:00', 502, 150.0, 0.0, 'VENTA DIRECTA', 'JUAN'), "
                     "(2026, 12, 10, '2026-12-10 09:00:00', 503, 200.0, 0.0, 'VENTA DIRECTA', 'ANA')"
                 ))
 
-            # 3. Validar las 2 vistas SQL BI en columnas, orden, tipado y normalizacion
+            # 3. Validar vistas BI puras (solo alias + tipado DATE, cero CASE WHEN de negocio)
             with mem_eng.connect() as conn:
                 df_vw_v = pd.read_sql(text("SELECT * FROM [vw_ventas_bi] ORDER BY [AÑO]"), conn)
                 df_vw_d = pd.read_sql(text("SELECT * FROM [vw_despacho_bi] ORDER BY [Año]"), conn)
 
             self.assertEqual(list(df_vw_v.columns), list(VENTAS_BI_EXPORT_MAPPING.values()))
             self.assertEqual(len(df_vw_v), 3)
-            self.assertEqual(df_vw_v["DPTO"].iloc[0], "EXPORTACION")
-            self.assertEqual(df_vw_v["REGION M"].iloc[0], "EXPORTACION")
-            self.assertEqual(df_vw_v["DPTO PAGADOR"].iloc[0], "EXPORTACION")
-            self.assertEqual(df_vw_v["TIPO DE VENTA"].iloc[0], "VENTA INDIRECTA")
-            self.assertEqual(df_vw_v["VENDEDOR SAP"].iloc[0], "OTROS")
-            self.assertEqual(df_vw_v["VENDEDOR"].iloc[0], "OTROS")
-            self.assertEqual(df_vw_v["VENDEDOR OK"].iloc[0], "OTROS")
-            self.assertEqual(df_vw_v["VENDEDOR SAP"].iloc[1], "V10")
-            self.assertEqual(float(df_vw_v["Bonificaciones"].iloc[0]), 0.0)
             self.assertEqual(str(df_vw_v["Fe.contabilización"].iloc[0]), "2024-12-15")
 
             self.assertEqual(list(df_vw_d.columns), list(DESPACHO_BI_MAPPING.values()))
             self.assertEqual(len(df_vw_d), 3)
-            self.assertEqual(df_vw_d["Tipo de venta"].iloc[0], "VENTA INDIRECTA")
-            self.assertEqual(df_vw_d["VENDEDOR"].iloc[0], "OTROS")
-            self.assertEqual(df_vw_d["VENDEDOR"].iloc[1], "JUAN")
             self.assertEqual(str(df_vw_d["Día natural"].iloc[0]), "2024-12-10")
 
             sql_v_ms = get_view_select_sql("vw_ventas_bi", "mssql")
             sql_d_ms = get_view_select_sql("vw_despacho_bi", "mssql")
+            self.assertNotIn("CASE WHEN", sql_v_ms)
+            self.assertNotIn("CASE WHEN", sql_d_ms)
             self.assertIn("CAST(v.[fe_contabilizacion] AS DATE) AS [Fe.contabilización]", sql_v_ms)
             self.assertIn("CAST(v.[fecha_entrada] AS DATE) AS [Fecha de entrada]", sql_v_ms)
             self.assertIn("CAST(v.[fecha_valor] AS DATE) AS [Fecha valor]", sql_v_ms)
-            self.assertIn("CAST(COALESCE(v.bonificaciones, 0) AS DECIMAL(18, 4)) AS [Bonificaciones]", sql_v_ms)
             self.assertIn("CAST(d.[fecha_salida] AS DATE) AS [Día natural]", sql_d_ms)
             self.assertIn("CAST(d.[fecha_facturacion] AS DATE) AS [Fecha facturación]", sql_d_ms)
 
@@ -3813,38 +3809,46 @@ class TestEltPipeline(unittest.TestCase):
                 finally:
                     wb_v.close()
 
-                # 5. load_historial_ventas_excel normaliza GENERIC/AGENCIA/Bonificaciones nulas directo al cargar a BD
+                # 5. load_historial_ventas_excel normaliza GENERIC/AGENCIA/'0'->'OTROS'/Bonificaciones directo al cargar a BD
                 hist_xlsx = out_dir / "HISTORIAL VENTAS.xlsx"
                 with pd.ExcelWriter(hist_xlsx, engine="openpyxl") as writer:
                     pd.DataFrame([{
                         "Ejercicio": 2023, "AÑO": 2023, "MES": 6, "Documento comercial": 77,
                         "DPTO": "GENERIC", "REGION M": "GENERIC", "DPTO PAGADOR": "GENERIC",
-                        "TIPO DE VENTA": "AGENCIA BENI", "Bonificaciones": None,
+                        "TIPO DE VENTA": "AGENCIA BENI", "VENDEDOR SAP": "0", "VENDEDOR": "0", "VENDEDOR OK": "0",
+                        "Bonificaciones": None,
                     }]).to_excel(writer, sheet_name="VENTAS", index=False)
                     pd.DataFrame([{
                         "Año": 2023, "Mes": 6, "x": 10, "Documento venta": 88,
-                        "Tipo de venta": "AGENCIA BENI",
+                        "Tipo de venta": "AGENCIA BENI", "VENDEDOR": "0",
                     }]).to_excel(writer, sheet_name="DESPACHOS", index=False)
                 load_historial_ventas_excel(file_path=hist_xlsx, force_closed=True)
                 with mem_eng.connect() as conn:
                     v_2023 = conn.execute(text(
-                        "SELECT dpto, region_m, dpto_pagador, tipo_venta, bonificaciones FROM int_ventas_bi WHERE anio=2023"
+                        "SELECT dpto, region_m, dpto_pagador, tipo_venta, vendedor_sap, vendedor, vendedor_ok, bonificaciones "
+                        "FROM int_ventas_bi WHERE anio=2023"
                     )).fetchone()
                     d_2023 = conn.execute(text(
-                        "SELECT tipo_venta FROM int_despacho_bi WHERE anio=2023"
+                        "SELECT tipo_venta, vendedor FROM int_despacho_bi WHERE anio=2023"
                     )).fetchone()
-                self.assertEqual(tuple(v_2023[:4]), ("EXPORTACION", "EXPORTACION", "EXPORTACION", "VENTA INDIRECTA"))
-                self.assertEqual(float(v_2023[4]), 0.0)
-                self.assertEqual(d_2023[0], "VENTA INDIRECTA")
+                self.assertEqual(tuple(v_2023[:7]), ("EXPORTACION", "EXPORTACION", "EXPORTACION", "VENTA INDIRECTA", "OTROS", "OTROS", "OTROS"))
+                self.assertEqual(float(v_2023[7]), 0.0)
+                self.assertEqual(tuple(d_2023), ("VENTA INDIRECTA", "OTROS"))
 
-            # 6. CLI sync-views funciona y gd20/transform.sql normaliza GENERIC en SELECT final sin tocar ingreso_bruto
+            # 6. CLI sync-views y reglas en transform.sql (SRP: negocio en transform.sql, no en vistas)
             self.assertEqual(main(["sync-views"]), 0)
             from itacamba_reportes.core.audit.period_control import infer_dominant_period
             self.assertTrue(sa_inspect(conn_mod.engine).has_table("int_ventas_bi"))
             self.assertIsNone(infer_dominant_period("int_query", eng=conn_mod.engine))
-            gd_sql = (Path(__file__).resolve().parents[1] / "src" / "itacamba_reportes" / "inputs" / "gd20" / "transform.sql").read_text(encoding="utf-8")
+            src_root = Path(__file__).resolve().parents[1] / "src" / "itacamba_reportes"
+            gd_sql = (src_root / "inputs" / "gd20" / "transform.sql").read_text(encoding="utf-8")
+            dbi_sql = (src_root / "outputs" / "despacho_bi" / "transform.sql").read_text(encoding="utf-8")
             self.assertIn("= 'GENERIC' THEN 'EXPORTACION'", gd_sql)
+            self.assertIn("= '0' THEN 'OTROS' ELSE s3.vendedor_sap", gd_sql)
+            self.assertIn("= '0' THEN 'OTROS' ELSE s3.vendedor", gd_sql)
+            self.assertIn("= '0' THEN 'OTROS' ELSE s3.vendedor_ok", gd_sql)
             self.assertIn("UPPER(s1.dpto) = 'GENERIC' AND UPPER(s1.incoterms) = 'FCA'", gd_sql)
+            self.assertIn("NULLIF(NULLIF(LTRIM(RTRIM(c.vendedor)), ''), '0')", dbi_sql)
         finally:
             conn_mod.set_engine(orig_eng)
 

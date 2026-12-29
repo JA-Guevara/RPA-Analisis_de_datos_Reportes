@@ -91,11 +91,6 @@ def get_despacho_mes_dataframe(
     with active_eng.connect() as conn:
         df = pd.read_sql(query, conn)
 
-    if "tipo_venta" in df.columns:
-        mask_ag = df["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
-        if mask_ag.any():
-            df.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
-
     _, max_day = calendar.monthrange(rep_year, rep_month)
     days_clean = pd.to_numeric(df["dia"], errors="coerce").fillna(1).astype(int).clip(1, max_day)
     df["fecha"] = pd.to_datetime(

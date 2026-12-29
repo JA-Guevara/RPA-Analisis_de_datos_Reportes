@@ -154,12 +154,13 @@ SELECT
         ELSE 'VENTA INDIRECTA' 
     END AS tipo_venta,
 
-    -- Vendedor: regla desde int_ref_vendedor_fijo o Cartera
-    CASE
-        WHEN vf_ex.vendedor IS NOT NULL THEN vf_ex.vendedor
-        WHEN vf_def.vendedor IS NOT NULL THEN vf_def.vendedor
-        ELSE COALESCE(c.vendedor, 'OTROS')
-    END AS vendedor,
+    -- Vendedor: regla desde int_ref_vendedor_fijo o Cartera (normalizando '0'/vacío a 'OTROS')
+    COALESCE(
+        NULLIF(NULLIF(LTRIM(RTRIM(vf_ex.vendedor)), ''), '0'),
+        NULLIF(NULLIF(LTRIM(RTRIM(vf_def.vendedor)), ''), '0'),
+        NULLIF(NULLIF(LTRIM(RTRIM(c.vendedor)), ''), '0'),
+        'OTROS'
+    ) AS vendedor,
 
     -- Desarrollador: vendedor_ok en Equipo
     COALESCE(eq_v.vendedor_ok, 'OTROS') AS desarrollador,

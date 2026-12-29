@@ -41,20 +41,6 @@ def get_ventas_bi_dataframe(
     with active_eng.connect() as conn:
         df = pd.read_sql(text(query), conn, params=params)
 
-    # Normalizacion defensiva identica a dbo.vw_ventas_bi
-    if "dpto" in df.columns:
-        df["dpto"] = df["dpto"].replace({"GENERIC": "EXPORTACION"})
-    if "region_m" in df.columns:
-        df["region_m"] = df["region_m"].replace({"GENERIC": "EXPORTACION"})
-    if "dpto_pagador" in df.columns:
-        df["dpto_pagador"] = df["dpto_pagador"].replace({"GENERIC": "EXPORTACION"})
-    if "tipo_venta" in df.columns:
-        mask_ag = df["tipo_venta"].astype("string").str.upper().str.contains("AGENCIA", na=False)
-        if mask_ag.any():
-            df.loc[mask_ag, "tipo_venta"] = "VENTA INDIRECTA"
-    if "bonificaciones" in df.columns:
-        df["bonificaciones"] = pd.to_numeric(df["bonificaciones"], errors="coerce").fillna(0)
-
     mapped = map_export_columns(df, VENTAS_BI_EXPORT_MAPPING)
     scope_label = (
         "histórico completo"

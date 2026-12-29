@@ -133,7 +133,7 @@ def transform_ventas_bi_month(
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(volumen_toneladas), 0), "
                 "COALESCE(SUM(ingreso_bruto), 0), "
-                "SUM(CASE WHEN canal = 'OTROS' OR vendedor = '0' OR equipo = 'No encontrado' THEN 1 ELSE 0 END) "
+                "SUM(CASE WHEN canal = 'OTROS' OR vendedor IN ('0', 'OTROS') OR equipo = 'No encontrado' THEN 1 ELSE 0 END) "
                 "FROM [int_gd20] WHERE anio = :y AND mes = :m"
             ),
             {"y": target_anio, "m": target_mes},
@@ -149,7 +149,7 @@ def transform_ventas_bi_month(
     fallback_cnt = int(stats[3] or 0) if stats and len(stats) > 3 else 0
     if fallback_cnt > 0:
         logger.warning(
-            "VENTAS BI (%04d-%02d): %d fila(s) con campos sin homologar (canal=OTROS / vendedor=0 / equipo=No encontrado).",
+            "VENTAS BI (%04d-%02d): %d fila(s) con campos sin homologar (canal=OTROS / vendedor=OTROS / equipo=No encontrado).",
             target_anio,
             target_mes,
             fallback_cnt,
